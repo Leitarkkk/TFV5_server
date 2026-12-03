@@ -431,7 +431,7 @@ class ForumDb(Db):
             return pid
 
         with self.lock:
-            pid = self._execute_with_retry(insert_post)
+            pid = self._execute_with_retry(insert_post, ambiguous_is_fatal=True)
 
         return pid
 

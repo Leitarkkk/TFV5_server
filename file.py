@@ -414,17 +414,18 @@ def clean_user_files(port_api : int, uid : int, file_cursor : FileDb):
     return [(hashes,) for hashes, _ in rows]
 
 
-def collect_expired(port_api: int, sticker_cursor,  file_cursor: FileDb, file_last_time: float = 0.0):
+def collect_expired(port_api: int, sticker_cursor,  file_cursor: FileDb,
+                    file_last_time: float = 0.0, ref_last_time: float = -1):
     """回收过期文件（贴图不参与自动删除）"""
     deleted = []
-    for hashes in file_cursor.collect_expired_hashes(file_last_time):
+    for hashes in file_cursor.collect_expired_hashes(file_last_time, ref_last_time):
         if sticker_cursor.query_hash_exist(hashes):
             continue
         if sticker_cursor.sticker_file_exists(hashes):
             continue
         target_path = file_path(port_api, hashes)
         with _storage_lock(port_api, "blob", hashes):
-            if not file_cursor.should_collect(hashes, file_last_time):
+            if not file_cursor.should_collect(hashes, file_last_time, ref_last_time):
                 continue
             file_cursor.delete_blob_relations(hashes)
             _remove_media_locked(port_api, hashes, file_cursor)
@@ -751,6 +752,7 @@ def sweep_stale_chunk_uploads(port_api : int, file_cursor : FileDb, max_age : fl
         removed += _remove_expired_chunk_files(port_api, expired_id, file_cursor)
 
     now = time.time()
+    staging_max_age = max(max_age, 6 * 3600.0)
     for directory, prefixes in (
         (tmp_dir(port_api), (".chunk_", ".asm_", ".stg_")),
         ("res/{}/file".format(port_api), (".tmp_",)),
@@ -765,7 +767,12 @@ def sweep_stale_chunk_uploads(port_api : int, file_cursor : FileDb, max_age : fl
                 continue
             path = os.path.join(directory, name)
             try:
-                if now - os.path.getmtime(path) > max_age:
+                limit = (
+                    staging_max_age
+                    if name.startswith((".asm_", ".stg_"))
+                    else max_age
+                )
+                if now - os.path.getmtime(path) > limit:
                     if name.startswith(".chunk_"):
                         file_id = name[len(".chunk_"):].rsplit("_", 1)[0]
                         if file_id not in checked_ids:

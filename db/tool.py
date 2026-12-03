@@ -22,6 +22,16 @@ def is_retryable_error(dialect, exc) -> bool:
     return code is None
 
 
+def is_ambiguous_error(dialect, exc) -> bool:
+    codes = getattr(dialect, "ambiguous_error_codes", ())
+    if not codes:
+        return False
+    code = getattr(exc, "pgcode", None)
+    if code is None and exc.args and isinstance(exc.args[0], int):
+        code = exc.args[0]
+    return code is not None and code in codes
+
+
 class Db:
     def __init__(self, path_or_dsn, PORT_API, PORT_TCP,
                  WAL_mode=True, max_retries=3, dialect=None):
@@ -79,7 +89,8 @@ class Db:
             return False
         return is_retryable_error(self.dialect, exc)
 
-    def _execute_with_retry(self, db_operation, *args, **kwargs):
+    def _execute_with_retry(self, db_operation, *args, ambiguous_is_fatal=False, **kwargs):
+        """执行写操作"""
         error_types = self.dialect.retryable_error_types or (
             self.dialect.DatabaseError,
         )
@@ -91,6 +102,8 @@ class Db:
                     self.conn.rollback()
                 except Exception:
                     pass
+                if ambiguous_is_fatal and is_ambiguous_error(self.dialect, exc):
+                    raise
                 if attempt == self.max_retries - 1 or not self._is_retryable(exc):
                     raise
                 self._reconnect()

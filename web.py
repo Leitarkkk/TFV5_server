@@ -1180,7 +1180,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 lifecycle = states.get(hashes) or {}
                 state = lifecycle.get("state", "active")
                 if metadata is None or state != "active":
-                    # 上传者已删除
+                    # 内容已不可用
                     ownerless = cached_metadata(hashes) or {}
                     still_present = file_cursor.file_exists(hashes)
                     tombstone = {

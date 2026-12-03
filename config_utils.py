@@ -31,7 +31,8 @@ FEATURE_DEFAULTS = {
 
 
 def get_features(cfg) -> dict:
-    """读取功能开关并与默认值深合并（缺键/类型不对回退默认）。
+    """
+    读取功能开关并与默认值深合并
     """
     raw = cfg.get("features") if isinstance(cfg, dict) else None
     if not isinstance(raw, dict):
@@ -52,7 +53,8 @@ def get_features(cfg) -> dict:
 
 
 def feature_gate(cfg, *path) -> bool:
-    """按嵌套路径读取功能开关，缺键类型不对时 1111
+    """
+    按嵌套路径读取功能开关，缺键类型不对时 1111
     """
     defaults = FEATURE_DEFAULTS
     value = cfg.get("features") if isinstance(cfg, dict) else None
@@ -67,7 +69,8 @@ def feature_gate(cfg, *path) -> bool:
 
 
 def merge_features(current, incoming) -> dict:
-    """把客户端提交的 features 深合并进当前值
+    """
+    把客户端提交的 features 深合并进当前值
     """
     if not isinstance(incoming, dict):
         raise ValueError("features must be an object")
@@ -93,7 +96,8 @@ def merge_features(current, incoming) -> dict:
 
 
 # 服务器可配置项
-# type: str / int / bool / enum；enum 附带 options。
+# type: str / int / bool / enum
+# enum 附带 options
 SETTINGS_SPEC = [
     {"key": "server_name", "type": "str", "default": "TouchFish", "category": "general"},
     {"key": "media_features", "type": "bool", "default": True, "category": "general"},
@@ -103,6 +107,7 @@ SETTINGS_SPEC = [
     {"key": "jwt_max_per_user", "type": "int", "min": 0, "allow_unlimited": True, "default": 5, "category": "security"},
     {"key": "captcha", "type": "bool", "default": False, "category": "security"},
     {"key": "file_last_time", "type": "int", "min": 0, "default": 72, "category": "storage"},
+    {"key": "file_ref_last_time", "type": "int", "min": 0, "allow_unlimited": True, "default": -1, "category": "storage"},
     {"key": "max_file_size", "type": "int", "min": 0, "allow_unlimited": True, "default": -1, "category": "storage"},
     {"key": "max_avatar_size", "type": "int", "min": 0, "allow_unlimited": True, "default": -1, "category": "storage"},
     {"key": "user_storage_quota", "type": "int", "min": 0, "allow_unlimited": True, "default": -1, "category": "storage"},

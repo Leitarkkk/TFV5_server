@@ -571,7 +571,7 @@ class GroupDb(Db):
                 self.conn.commit()
                 return gid
 
-            return self._execute_with_retry(operation)
+            return self._execute_with_retry(operation, ambiguous_is_fatal=True)
 
     def delete_group(self, gid: int):
         with self.lock:

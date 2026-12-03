@@ -379,6 +379,15 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 此外 `file_last_time` 控制引用计数为 0 且超时的文件自动清理（单位：小时）。
 
+`file_ref_last_time` 控制**引用本身的有效期**（单位：小时，默认 `-1` 表示引用永不过期）。
+它与 `file_last_time` 相互独立：
+
+| 文件状态 | 依据 | 配置 |
+| --- | --- | --- |
+| 没有任何活跃引用 | 引用归零时刻（无则上传时间） | `file_last_time` |
+| 仍有活跃引用 | 最近一次引用时间 | `file_ref_last_time`（`-1` 关闭） |
+
+
 OSS2 相关参数不在管理接口内，需写在 `res/<port>/config.json`：`storage_backend`、`oss2_authid`、`oss2_authkey`、`oss2_endpoint`、`oss2_bucket`。可选 `oss2_public_endpoint` 指定预签名直链使用的公网域名（含或不含 `http(s)://` 均可，不带协议时按 `https` 处理）
 
 不配置时由 `oss2_endpoint` 去掉 `-internal` 自动推导，因此常规内网 endpoint（`oss-cn-xxx-internal.aliyuncs.com`）无需额外配置。若 `oss2_endpoint` 是自定义 CNAME 且仅内网可达，则必须显式配置 `oss2_public_endpoint`。

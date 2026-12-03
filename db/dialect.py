@@ -94,6 +94,7 @@ class SQLDialect(ABC):
     retryable_error_types: tuple = ()
     # 可重试的错误码（MySQL errno / PostgreSQL SQLSTATE）与消息片段（SQLite 没码！（当然不是骂SQLITE）
     retryable_error_codes: tuple = ()
+    ambiguous_error_codes: tuple = ()
     retryable_error_hints: tuple = ()
     IntegrityError: type = Exception
     DatabaseError: type = Exception
@@ -318,6 +319,9 @@ class MySQLDialect(SQLDialect):
         self._upsert_row_alias = True
         # 死锁 / 锁等待超时 / 连接断开 / 连接数打满 / 服务端正在关闭
         self.retryable_error_codes = (1205, 1213, 2006, 2013, 1040, 1053)
+        # 2006 server gone away / 2013 lost connection / 2055 lost connection /
+        # 1053 server shutdown in progress：提交阶段断连时无法判断是否已写入。
+        self.ambiguous_error_codes = (2006, 2013, 2055, 1053)
         try:
             import pymysql.err
             self.retryable_error_types = (
@@ -657,6 +661,9 @@ class PostgreSQLDialect(SQLDialect):
         self.retryable_error_codes = (
             "40001", "40P01", "57P01", "57P02", "08000", "08003", "08006", "53300",
         )
+        # 08xxx = connection_exception，57P01/57P02 = 服务端关停：
+        # 连接在提交阶段断开时，事务可能已经落盘。
+        self.ambiguous_error_codes = ("08000", "08003", "08006", "57P01", "57P02")
         try:
             import psycopg2.errors
             import psycopg2

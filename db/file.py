@@ -240,39 +240,71 @@ class FileDb(Db):
     _NO_LIVE_REF = ("NOT EXISTS (SELECT 1 FROM file_references r "
                     "WHERE r.hash = f.hash AND r.revoked = 0)")
 
-    def collect_expired_hashes(self, expiry_hours: float):
-        """
-        返回可自动清理的 hash
+    def collect_expired_hashes(self, expiry_hours: float, ref_expiry_hours: float = -1):
+        """返回可自动清理的 hash
         """
         now = time.time()
         cutoff = now - max(float(expiry_hours), 0) * 3600
+        params = [cutoff]
+        ref_clause = ""
+        if float(ref_expiry_hours) >= 0:
+            ref_cutoff = now - max(float(ref_expiry_hours), 0) * 3600
+            ref_clause = """
+              OR (
+                    EXISTS (SELECT 1 FROM file_references r
+                            WHERE r.hash = f.hash AND r.revoked = 0)
+                AND (SELECT MAX(r.last_referenced_at) FROM file_references r
+                     WHERE r.hash = f.hash AND r.revoked = 0) <= ?
+              )"""
+            params.append(ref_cutoff)
         rows = self.query("""
             SELECT f.hash FROM file f
-            WHERE {no_live}
-              AND COALESCE(
-                    (SELECT g.zero_references_at FROM file_gc g
-                     WHERE g.hash = f.hash),
-                    (SELECT MAX(u.created_at) FROM file_uploaders u
-                     WHERE u.hash = f.hash),
-                    0) <= ?
-        """.format(no_live=self._NO_LIVE_REF), (cutoff,))
+            WHERE
+              (
+                {no_live}
+                AND COALESCE(
+                      (SELECT g.zero_references_at FROM file_gc g
+                       WHERE g.hash = f.hash),
+                      (SELECT MAX(u.created_at) FROM file_uploaders u
+                       WHERE u.hash = f.hash),
+                      0) <= ?
+              ){ref}
+        """.format(no_live=self._NO_LIVE_REF, ref=ref_clause), tuple(params))
         return [row[0] for row in rows]
 
-    def should_collect(self, hashes : str, expiry_hours: float = 0.0):
-        """复核单个 hash"""
+    def should_collect(self, hashes : str, expiry_hours: float = 0.0,
+                       ref_expiry_hours: float = -1):
+        """复核单个 hash，判据与 collect_expired_hashes 一致。"""
         now = time.time()
         cutoff = now - max(float(expiry_hours), 0) * 3600
+        params = [hashes, cutoff]
+        ref_clause = ""
+        if float(ref_expiry_hours) >= 0:
+            ref_cutoff = now - max(float(ref_expiry_hours), 0) * 3600
+            ref_clause = """
+              OR (
+                    EXISTS (SELECT 1 FROM file_references r
+                            WHERE r.hash = f.hash AND r.revoked = 0)
+                AND (SELECT MAX(r.last_referenced_at) FROM file_references r
+                     WHERE r.hash = f.hash AND r.revoked = 0) <= ?
+              )"""
+            params.append(ref_cutoff)
         rows = self.query("""
             SELECT 1 FROM file f
             WHERE f.hash = ?
-              AND {no_live}
-              AND COALESCE(
-                    (SELECT g.zero_references_at FROM file_gc g
-                     WHERE g.hash = f.hash),
-                    (SELECT MAX(u.created_at) FROM file_uploaders u
-                     WHERE u.hash = f.hash),
-                    0) <= ?
-        """.format(no_live=self._NO_LIVE_REF), (hashes, cutoff))
+              AND (
+                -- 对了这里要注意优先级
+                (
+                  {no_live}
+                  AND COALESCE(
+                        (SELECT g.zero_references_at FROM file_gc g
+                         WHERE g.hash = f.hash),
+                        (SELECT MAX(u.created_at) FROM file_uploaders u
+                         WHERE u.hash = f.hash),
+                        0) <= ?
+                ){ref}
+              )
+        """.format(no_live=self._NO_LIVE_REF, ref=ref_clause), tuple(params))
         return bool(rows)
 
     def delete_blob_relations(self, hashes: str):
@@ -516,12 +548,21 @@ class FileDb(Db):
                 self.conn.commit()
             return self._execute_with_retry(operation)
 
-    def expire_stale_chunk_tasks(self, max_age : float = 3600.0):
-        """删除长时间无活动的任务（含已完成的），返回被删除的 file_id 列表。"""
-        cutoff = time.time() - max_age
+    def expire_stale_chunk_tasks(self, max_age : float = 3600.0,
+                                 finalize_grace : float = 6 * 3600.0):
+        """删除长时间无活动的任务（含已完成的），返回被删除的 file_id 列表
+        """
+        now = time.time()
+        cutoff = now - max_age
+        finalize_cutoff = now - max(finalize_grace, max_age)
         with self.lock:
             def operation():
-                self.cursor.execute("SELECT file_id FROM chunk_upload_tasks WHERE updated_at <= ?", (cutoff,))
+                self.cursor.execute(
+                    "SELECT file_id FROM chunk_upload_tasks "
+                    "WHERE (status != 'finalizing' AND updated_at <= ?) "
+                    "   OR (status = 'finalizing' AND updated_at <= ?)",
+                    (cutoff, finalize_cutoff),
+                )
                 expired = [row[0] for row in self.cursor.fetchall()]
                 for expired_id in expired:
                     self.cursor.execute("DELETE FROM chunk_upload_parts WHERE file_id = ?", (expired_id,))

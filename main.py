@@ -71,6 +71,7 @@ ENABLE_WERKZEUG_LOG = False
 USE_DEV_SERVER = False
 WAITRESS_THREADS = 4
 WAITRESS_CONNECTION_LIMIT = 1000
+BIND_HOST = "0.0.0.0"
 
 # Sql 游标
 # 节省资源，一个游标用到天荒地老
@@ -90,6 +91,9 @@ def parse_args(argv=None):
     parser.add_argument("--log", action="store_true", help="启动内置 API 服务器时输出 Werkzeug 日志（仅 --dev-server 有效）")
     parser.add_argument("--waitress-threads", type=int, default=16, help="waitress 工作线程数（默认 16，仅 waitress 有效）")
     parser.add_argument("--waitress-connection-limit", type=int, default=1000, help="waitress 最大并发连接数（默认 1000，仅 waitress 有效）")
+    parser.add_argument("--bind", dest="bind_host", default=None,
+                        help="API 服务器监听地址（默认取配置里的 bind_host，缺省 0.0.0.0）。"
+                             "只想被反代访问时填 127.0.0.1。")
     args = parser.parse_args(argv)
     args.cli_mode = len(sys.argv) > 1 if argv is None else len(argv) > 0
     return args
@@ -407,12 +411,44 @@ def _database_settings(config):
     }
 
 
+def _validate_bind_host(value, source):
+    """校验监听地址"""
+    import ipaddress
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("{} 必须是 IP 地址字符串。".format(source))
+    text = value.strip()
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        raise ValueError(
+            "{} = {!r} 不是合法的 IP 地址。"
+            "常用取值：0.0.0.0（全网，默认）、127.0.0.1（仅本机/反代）、::（IPv6 全网）。".format(source, text)
+        )
+    return text
+
+
+def _resolve_bind_host(config, config_path, override=None):
+    current = config.get("bind_host")
+    if not isinstance(current, str) or not current.strip():
+        current = "0.0.0.0"
+        try:
+            update_json(config_path, lambda cfg: cfg.setdefault("bind_host", "0.0.0.0"))
+            config["bind_host"] = current
+            prt("已修复旧版配置为 bind_host=0.0.0.0！", "yellow")
+        except Exception as exc:  # noqa: BLE001 - 迁移失败不应阻止启动
+            prt("[WARN] bind_host 写入配置失败，本次按 0.0.0.0 启动: {}".format(exc), "yellow")
+    host = _validate_bind_host(current, "bind_host")
+    if override is not None:
+        host = _validate_bind_host(override, "--bind")
+    return host
+
+
 def flask_thread():
     if USE_DEV_SERVER:
-        FLASK_APP.run(host='0.0.0.0', port=PORT_API, debug=ENABLE_DEBUG, use_reloader=False, threaded=True)
+        FLASK_APP.run(host=BIND_HOST, port=PORT_API, debug=ENABLE_DEBUG, use_reloader=False, threaded=True)
     else:
         from waitress import serve as waitress_serve
-        waitress_serve(FLASK_APP, host='0.0.0.0', port=PORT_API,
+        waitress_serve(FLASK_APP, host=BIND_HOST, port=PORT_API,
                        threads=WAITRESS_THREADS, connection_limit=WAITRESS_CONNECTION_LIMIT)
 
 def tcp_thread():
@@ -425,6 +461,7 @@ def main(args=None):
     global PORT_API
     global PORT_TCP
     global PUB_KEY
+    global BIND_HOST
     global HASHER
     global PRI_KEY
     global USER_CURSOR
@@ -509,6 +546,10 @@ def main(args=None):
     server_cfg = read_json(config_path)
     if not isinstance(server_cfg, dict):
         raise ValueError(f"{config_path} 必须包含服务器配置对象。")
+    BIND_HOST = _resolve_bind_host(
+        server_cfg, config_path, getattr(args, "bind_host", None)
+    )
+    print("API 监听地址：{}".format(BIND_HOST))
     dialect, db_dsn = _database_settings(server_cfg)
 
     ensure_storage_dirs(PORT_API)
@@ -580,6 +621,7 @@ def main(args=None):
     def file_auto_collecter():
         last_config_read = 0.0
         expiry = 72
+        ref_expiry = -1
         config_ttl = 300
         last_oss_cleanup = 0.0
         while True:
@@ -587,9 +629,11 @@ def main(args=None):
                 now = time.time()
                 if now - last_config_read > config_ttl:
                     with open("res/{}/config.json".format(PORT_API), "r", encoding="utf-8") as handle:
-                        expiry = json.load(handle).get("file_last_time", 72)
+                        cfg = json.load(handle)
+                    expiry = cfg.get("file_last_time", 72)
+                    ref_expiry = cfg.get("file_ref_last_time", -1)
                     last_config_read = now
-                collect_expired(PORT_API, STICKER_CURSOR, FILE_CURSOR, expiry)
+                collect_expired(PORT_API, STICKER_CURSOR, FILE_CURSOR, expiry, ref_expiry)
                 # 清理 OSS2 模式下载遗留的 .oss_ 临时文件、超时分块任务与无主缩略图（每 10 分钟一次）
                 if now - last_oss_cleanup > 600:
                     import oss_store

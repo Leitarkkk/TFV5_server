@@ -368,6 +368,7 @@
     "captcha_provider" : <captcha_provider>,
     "captcha_site_key" : <captcha_site_key>,
     "file_last_time" : <file_last_time>,
+    "file_ref_last_time" : <file_ref_last_time>,
     "groups_limit" : <groups_limit>,
     "single_group_max_people" : <single_group_max_people>,
     "max_file_size" : <max_file_size>,
@@ -405,6 +406,7 @@
     "server_name" : <server_name>,
     "captcha" : <captcha>,
     "file_last_time" : <file_last_time>,
+    "file_ref_last_time" : <file_ref_last_time>,
     "groups_limit" : <groups_limit>,
     "single_group_max_people" : <single_group_max_people>,
     "max_file_size" : <max_file_size>,
@@ -424,6 +426,7 @@
 
 - `server_name` 必须是非空字符串
 - `file_last_time` 必须是大于等于 `0` 的整数
+- `file_ref_last_time` 支持 `-1` 表示引用永不过期（默认）
 - `groups_limit`、`single_group_max_people`、`max_file_size` 支持传入 `-1` 表示不限制
 - `features` 只接受已知键（见 `/info` 的 `features` 结构），叶值必须是布尔；未提交的键保持不变（深合并）。关闭后对应写端点返回 `FEATURE_DISABLED_*`（403）
 - `allow_register` 控制是否允许平台与客户端自助注册新账号；关闭后既有账号不受影响

@@ -246,7 +246,7 @@ CREATE TABLE IF NOT EXISTS notification_meta (
                 self.conn.commit()
                 return inserted
 
-            ids = self._execute_with_retry(operation)
+            ids = self._execute_with_retry(operation, ambiguous_is_fatal=True)
         records = []
         for index, (uid, ts, _, _) in enumerate(values):
             nid = ids[index] if index < len(ids) else None
