@@ -15,7 +15,7 @@ import db
 from db.dialect import SQLiteDialect, MySQLDialect, PostgreSQLDialect
 import avatar
 import jwt_keys
-from file import (init, collect_expired, sweep_stale_chunk_uploads,
+from file import (init, ensure_storage_dirs, collect_expired, sweep_stale_chunk_uploads,
                   sweep_orphan_media, start_media_worker, set_media_notifier)
 import logging
 from crypto import generate_rsa_keys, load_pub, load_pri
@@ -154,12 +154,8 @@ def create_new_server():
     try:
         with ExitStack() as databases:
             _initialize_new_instance(databases)
-        # Publish only after all files and the initial administrator are ready.
-        # update_json checks both ports again under the inter-process manifest lock.
         update_json(manifest, add_server, default=dict)
     except BaseException:
-        # At process interruption the manifest may have already been replaced.
-        # Only remove the directory exclusively created by this attempt.
         try:
             committed = read_json(manifest)
         except FileNotFoundError:
@@ -515,14 +511,17 @@ def main(args=None):
         raise ValueError(f"{config_path} 必须包含服务器配置对象。")
     dialect, db_dsn = _database_settings(server_cfg)
 
+    ensure_storage_dirs(PORT_API)
+    avatar.init(PORT_API)
+
     PUB_KEY = load_pub("res/{}/secret/pub.pem".format(PORT_API))
     PRI_KEY = load_pri("res/{}/secret/pri.pem".format(PORT_API))
     if PUB_KEY.public_numbers() != PRI_KEY.public_key().public_numbers():
         raise ValueError("请求信封公钥和私钥不匹配，请恢复匹配的密钥备份。")
     pub_pem = Path("res/{}/secret/pub.pem".format(PORT_API)).read_bytes()
 
-    # JWT 签名密钥环：与请求信封的 pri.pem/pub.pem 完全独立。
-    # 构造时只建目录、不生成密钥；首次以非对称算法签发时才落盘。
+    # JWT 签名密钥环
+    # 构造时只建目录、不生成密钥
     JWT_KEY_STORE = jwt_keys.KeyStore(
         "res/{}/secret".format(PORT_API),
         rsa_key_size=jwt_keys.normalize_rsa_key_size(
@@ -571,8 +570,7 @@ def main(args=None):
         # Ignore recent references that may still belong to an in-flight write.
         stale_message_reference_cutoff=time.time() - 3600,
     )
-    # 回填旧数据中 size 为 0/NULL 的文件大小
-    # （OSS2 模式下本地无文件，从 OSS head_object 获取；本地模式下从磁盘获取）
+    # 回填旧数据
     try:
         backfilled = FILE_CURSOR.backfill_missing_sizes()
         if backfilled > 0:

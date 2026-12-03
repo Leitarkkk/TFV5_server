@@ -259,17 +259,28 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             if external_issuers:
                 payload = jwt_tool.verify_external_token(token, external_issuers)
                 if payload is not None:
-                    try:
-                        uid = int(payload.get("sub"))
-                    except (TypeError, ValueError):
+                    token_use = payload.get("token_use")
+                    if token_use not in (None, "tfv5"):
                         return False, {"error": "token_expired"}
+                    iss = payload.get("iss")
+                    sub = payload.get("sub")
+                    if not isinstance(iss, str) or not isinstance(sub, str) or not sub:
+                        return False, {"error": "token_expired"}
+                    uid = user_cursor.get_identity_uid(iss, sub)
+                    if uid is None:
+                        return False, {"error": "external_not_linked"}
                     row = user_cursor.uid_query(uid)
                     if not row:
                         return False, {"error": "token_expired"}
+                    user_stat = row[0][4]
+                    if user_stat == "pending":
+                        return False, {"error": "pending_activation"}
+                    if user_stat == "banned" or _active_ban(int(uid)) is not None:
+                        return False, {"error": "account_banned"}
                     auth_version = user_cursor.get_auth_version(uid)
-                    if int(payload.get("av", -1)) != auth_version:
+                    if "av" in payload and int(payload.get("av", -1)) != auth_version:
                         return False, {"error": "token_expired"}
-                    identity = {"uid": uid, "stat": row[0][4], "auth_version": auth_version, "jti": payload.get("jti"), "sid": payload.get("sid"), "external": True}
+                    identity = {"uid": int(uid), "stat": user_stat, "auth_version": auth_version, "jti": payload.get("jti"), "sid": payload.get("sid"), "external": True}
                     flask_g.auth_identity = identity
                     return True, (identity, False)
 
@@ -289,7 +300,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 row = user_cursor.uid_query(uid)
                 if not row:
                     return False, {"error": "auth_failed"}
-                rejected = _full_ban_rejection(int(uid))
+                rejected = _legacy_account_rejection(uid, row)
                 if rejected is not None:
                     return False, rejected
                 identity = {"uid": int(uid), "stat": row[0][4]}
@@ -304,12 +315,25 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         row = user_cursor.uid_query(uid)
         if not row:
             return False, {"error": "auth_failed"}
-        rejected = _full_ban_rejection(int(uid))
+        rejected = _legacy_account_rejection(uid, row)
         if rejected is not None:
             return False, rejected
         identity = {"uid": int(uid), "stat": row[0][4]}
         flask_g.auth_identity = identity
         return True, (identity, True)
+
+    def _legacy_account_rejection(uid, row):
+        """legacy（uid+password）路径的账号状态拦截。
+
+        pending / banned 必须在这里拦：`_full_ban_rejection` 只查处罚表，
+        漏掉 users.stat，会让未激活账号绕过邮箱验证调用写接口。
+        """
+        stat = row[0][4] if row else None
+        if stat == "pending":
+            return {"error": "pending_activation"}
+        if stat == "banned":
+            return {"error": "account_banned"}
+        return _full_ban_rejection(int(uid))
 
     def verify_user(uid, pwd):
         """
@@ -320,6 +344,19 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if identity is not None and int(identity.get("uid", -1)) == int(uid):
             return True
         return user_cursor.verify_user(uid, pwd)
+
+    def verify_password_strict(uid, pwd):
+        """敏感操作的重认证：必须提供正确的当前密码，不接受 JWT 身份短路。
+
+        `verify_user` 在 token 身份匹配时直接放行（空密码也算通过），
+        这会让一枚被盗的 access token 直接完成改密/改邮箱，进而永久接管账号。
+        """
+        if not isinstance(pwd, str) or not pwd:
+            return False
+        try:
+            return user_cursor.verify_user(uid, pwd)
+        except Exception:
+            return False
 
     @app.after_request
     def allow_cross_origin_requests(response):
@@ -440,7 +477,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         "/avatar/upload_default_avatar",
         # 文件
         "/file/upload_file", "/file/chunked_upload", "/file/instant_upload",
-        "/file/delete_file", "/file/dereference_file",
+        "/file/delete_file", "/file/dereference_file", "/file/adopt_file",
         # 贴图
         "/sticker/upload",
         "/sticker/item/create", "/sticker/item/delete", "/sticker/item/reorder",
@@ -1130,13 +1167,44 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
     def enrich_message_files(records):
         cached_metadata = lru_cache(maxsize=None)(file_metadata)
+        state_reader = getattr(file_cursor, "lifecycle_states", None)
+        states = (state_reader([record.get("file_hash") for record in records
+                                if record.get("file_hash")])
+                  if state_reader is not None else {})
         for record in records:
             hashes = record.get("file_hash")
             if hashes:
                 metadata = cached_metadata(hashes, record.get("sender_uid"))
                 if metadata and record.get("file_name"):
                     metadata = with_display_file_name(metadata, record["file_name"])
-                record["file"] = metadata
+                lifecycle = states.get(hashes) or {}
+                state = lifecycle.get("state", "active")
+                if metadata is None or state != "active":
+                    # 上传者已删除
+                    ownerless = cached_metadata(hashes) or {}
+                    still_present = file_cursor.file_exists(hashes)
+                    tombstone = {
+                        "hash": hashes,
+                        "file_name": (record.get("file_name")
+                                      or ownerless.get("file_name") or hashes),
+                        "file_type": ownerless.get("file_type", "unknown"),
+                        "extension": ownerless.get("extension", ""),
+                        "size": ownerless.get("size", 0),
+                        "width": ownerless.get("width"),
+                        "height": ownerless.get("height"),
+                        "deleted": True,
+                        "deleted_by": lifecycle.get("deleted_by"),
+                    }
+                    if still_present:
+                        tombstone["download_url"] = "/file/get_file/{}".format(hashes)
+                        tombstone["info_url"] = "/file/get_file_info/{}".format(hashes)
+                    record["file"] = tombstone
+                else:
+                    # 文件仍可用
+                    metadata = dict(metadata)
+                    metadata["deleted"] = False
+                    metadata["can_adopt"] = True
+                    record["file"] = metadata
             preview = record.get("quote_preview")
             if preview and preview.get("file_hash"):
                 hashes = preview["file_hash"]
@@ -1594,30 +1662,32 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             user_cursor.upsert_device(uid, device_id, device_name, platform, now)
 
         # 达到会话上限时吊销最老的 session
-        revoked_oldest = False
-        if max_sessions > 0 and user_cursor.count_active_sessions(uid) >= max_sessions:
-            oldest_sid = user_cursor.get_oldest_session(uid)
-            if oldest_sid:
+        revoked_oldest_sid = None
+        with quota_lock(uid):
+            if max_sessions > 0 and user_cursor.count_active_sessions(uid) >= max_sessions:
+                oldest_sid = user_cursor.get_oldest_session(uid)
+                if not oldest_sid:
+                    return {"error": "token_limit_reached"}
                 user_cursor.revoke_session(oldest_sid, uid)
-                run_critical_side_effect(
-                    "disconnect_session_owner",
-                    lambda: instant_contact.disconnect_session(oldest_sid)
-                )
-                notify_user(uid, "session_replaced", "会话已被替换", "由于达到登录设备数量上限，您最早的登录会话已被自动吊销。")
-                revoked_oldest = True
-            else:
-                return {"error": "token_limit_reached"}
+                revoked_oldest_sid = oldest_sid
 
-        # 签发 refresh token 并建立 session
-        refresh_token = secrets.token_hex(32)
-        now = time.time()
-        session_expires = now + refresh_expires
-        session_id = user_cursor.create_session(
-            uid, refresh_token, now, session_expires, ip=client_ip, ua=user_agent,
-            device_id=device_id, location=None
-        )
+            # 签发 refresh token 并建立 session
+            refresh_token = secrets.token_hex(32)
+            now = time.time()
+            session_expires = now + refresh_expires
+            session_id = user_cursor.create_session(
+                uid, refresh_token, now, session_expires, ip=client_ip, ua=user_agent,
+                device_id=device_id, location=None
+            )
         if not session_id:
             return {"error": "auth_failed"}
+
+        if revoked_oldest_sid is not None:
+            run_critical_side_effect(
+                "disconnect_session_owner",
+                lambda: instant_contact.disconnect_session(revoked_oldest_sid)
+            )
+            notify_user(uid, "session_replaced", "会话已被替换", "由于达到登录设备数量上限，您最早的登录会话已被自动吊销。")
 
         try:
             token, payload = jwt_tool.issue_token(
@@ -1642,7 +1712,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "refresh_expires_in": int(refresh_expires),
             "expires_at": payload["exp"],
         }
-        if revoked_oldest:
+        if revoked_oldest_sid is not None:
             result["revoked_oldest"] = True
         return result
 
@@ -2019,7 +2089,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if uid is None:
             return {"error": "forbidden"}
         tokens = []
-        for session_id, created_at, last_seen_at, expires_at, _version, ip, ua in user_cursor.list_sessions(uid):
+        for session_row in user_cursor.list_sessions(uid):
+            (session_id, created_at, last_seen_at, expires_at,
+             _version, ip, ua) = session_row[:7]
             tokens.append({
                 "jti": session_id,
                 "session_id": session_id,
@@ -2202,7 +2274,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             uid = req["uid"]
             pwd = req["password"]
             new_pwd = req["new_pwd"]
-            if not verify_user(uid, pwd):
+            if not verify_password_strict(uid, pwd):
                 return bool_res()[False]
             if not password_allowed(new_pwd, read_config()) or not user_cursor.change_pwd(uid, new_pwd):
                 return bool_res()[False]
@@ -2329,7 +2401,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     def change_email(req):
         uid = req["uid"]
         pwd = req["password"]
-        if not verify_user(uid, pwd):
+        if not verify_password_strict(uid, pwd):
             return bool_res()[False]
         new_email = req["new_email"]
         return bool_res()[user_cursor.change_email(uid, new_email)]
@@ -3301,8 +3373,25 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         password = req["password"]
         if not verify_user(uid, password):
             return json.dumps({"success": False, "error": "auth_failed"})
+        if not check_search_rate(uid, max_per_window=20):
+            return json.dumps({"success": False, "error": "rate_limited"})
+        raw_keyword = str(req.get("keyword") or "").strip()
+        try:
+            limit = int(req.get("limit", 200))
+        except (TypeError, ValueError):
+            limit = 200
+        limit = max(1, min(limit, 500))
+        params = []
+        where = "stat != 'banned'"
+        if raw_keyword:
+            escaped = (raw_keyword.replace("\\", "\\\\")
+                       .replace("%", "\\%").replace("_", "\\_"))
+            where += " AND username LIKE ? ESCAPE '\\'"
+            params.append("%" + escaped + "%")
+        params.append(limit)
         rows = user_cursor.query(
-            "SELECT uid, username FROM users WHERE stat != 'banned' ORDER BY username"
+            "SELECT uid, username FROM users WHERE {} ORDER BY username LIMIT ?".format(where),
+            tuple(params),
         )
         return json.dumps([
             {"uid": row[0], "username": row[1]} for row in rows if row[0] != uid
@@ -3886,11 +3975,10 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             before_raw = flask_request.args.get("before_pid")
             limit_raw = flask_request.args.get("limit")
             before_pid = int(before_raw) if before_raw not in (None, "") else None
-            limit = int(limit_raw) if limit_raw not in (None, "") else None
+            limit = int(limit_raw) if limit_raw not in (None, "") else 30
         except (TypeError, ValueError):
             return {}
-        if limit is not None:
-            limit = max(1, min(limit, 100))
+        limit = max(1, min(limit, 100))
         try:
             posts, has_more = forum_cursor.query_posts_page(
                 fid_int, before_pid=before_pid, limit=limit)
@@ -4237,6 +4325,12 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         if not forum_cursor.query_post_pid(fid, pid):
             return bool_res()[False]
+        # 评论长度必须校验
+        if not isinstance(comment, str):
+            return bool_res()[False]
+        max_comment_length = read_config().get("max_comment_length", 2000)
+        if max_comment_length > 0 and len(comment) > max_comment_length:
+            return {"success": False, "error": "comment_too_long"}
         comment_time = forum_cursor.add_comment(fid, pid, uid, comment)
         if comment_time is None:
             return bool_res()[False]
@@ -4270,7 +4364,14 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     def get_all_comments(fid, pid):
         if not fid.isdigit() or not pid.isdigit():
             return {}
-        rows = forum_cursor.get_comments(int(fid), int(pid))
+        try:
+            limit = int(flask_request.args.get("limit", 500))
+            offset = int(flask_request.args.get("offset", 0))
+        except (TypeError, ValueError):
+            return {}
+        limit = max(1, min(limit, 500))
+        offset = max(0, min(offset, 100000))
+        rows = forum_cursor.get_comments(int(fid), int(pid), limit=limit, offset=offset)
         if not rows:
             return {}
         # 保持旧响应结构：{time_stamp: [uid, content]}
@@ -4809,7 +4910,12 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         target_row = get_user_row(target_uid)
         if target_row is None:
             return {"success": False, "error": "user_not_found"}
-        if target_row[4] == "root":
+        operator_row = get_user_row(uid)
+        operator_stat = operator_row[4] if operator_row else None
+        target_stat = target_row[4]
+        if target_stat == "root" and operator_stat != "root":
+            return {"success": False, "error": "forbidden"}
+        if target_stat == "admin" and operator_stat != "root":
             return {"success": False, "error": "forbidden"}
         if uid == target_uid:
             return {"success": False, "error": "cannot_punish_self"}
@@ -4891,9 +4997,22 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         row = punishments_cursor.get(punishment_id)
         if row is None:
             return bool_res()[False]
+        target_uid = row[1]
+        issuer_uid = row[4]
+        if row[7] is not None:
+            return {"success": False, "error": "already_revoked"}
+        if target_uid == uid:
+            return {"success": False, "error": "cannot_revoke_self"}
+        operator_row = get_user_row(uid)
+        operator_stat = operator_row[4] if operator_row else None
+        target_row = get_user_row(target_uid)
+        if target_row is not None and target_row[4] in ("admin", "root") and operator_stat != "root":
+            return {"success": False, "error": "forbidden"}
+        issuer_row = get_user_row(issuer_uid) if issuer_uid else None
+        if issuer_row is not None and issuer_row[4] == "root" and operator_stat != "root":
+            return {"success": False, "error": "forbidden"}
         punishments_cursor.revoke(punishment_id, uid)
 
-        target_uid = row[1]
         _sweep_legacy_ban(target_uid)
         notify_user(target_uid, "punishment.revoked", "处罚已解除",
                     "你的一条处罚已被解除。", sender=uid,
@@ -5023,6 +5142,15 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if user_stat in _BLOCKED_STATS:
             return json.dumps({"success": False, "error": "banned"})
         cfg = read_config()
+        estimated = (len(file_b64) * 3) // 4 if isinstance(file_b64, str) else 0
+        quota = cfg.get("user_storage_quota", -1)
+        max_quota = cfg.get("max_user_storage_quota", 73400320)
+        if quota != -1 or max_quota != -1:
+            precheck_used = file_cursor.get_user_storage_used(uid)
+            if quota != -1 and precheck_used + estimated > quota:
+                return json.dumps({"success": False, "error": "Storage quota exceeded"})
+            if max_quota != -1 and precheck_used + estimated > max_quota:
+                return json.dumps({"success": False, "error": "Storage quota exceeded"})
         normalized_name, payload = validate_file_upload(filename, file_b64, cfg)
         if normalized_name is None:
             return json.dumps({"success": False, "error": "invalid_request"})
@@ -5272,6 +5400,41 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[file.delete_user_file(port_api, uid, hashes, file_cursor)]
 
+    @api('/file/adopt_file', methods=['POST'])
+    def adopt_file(req):
+        """转存"""
+        uid = req["uid"]
+        password = req["password"]
+        hashes = req["hash"]
+        if not is_valid_file_hash(hashes) or not verify_user(uid, password):
+            return {"success": False, "error": "invalid_request"}
+        with quota_lock(uid):
+            # 已拥有
+            if file_cursor.get_active_user_filename(uid, hashes) is not None:
+                info = file_cursor.get_blob_info(hashes) or {}
+                size = (int(info.get("size") or 0)
+                        or file_cursor.get_file_size(hashes) or 0)
+                return json.dumps({"success": True, "hash": hashes, "size": size,
+                                   "already_owned": True}, ensure_ascii=False)
+            cfg = read_config()
+            quota = cfg.get("user_storage_quota", -1)
+            max_quota = cfg.get("max_user_storage_quota", 73400320)  # 默认 70MB
+            used = file_cursor.get_user_storage_used(uid)
+            reserved = file_cursor.get_user_reserved_storage(uid)
+            info = file_cursor.get_blob_info(hashes) or {}
+            size = int(info.get("size") or 0) or file_cursor.get_file_size(hashes) or 0
+            # 转存
+            if quota != -1 and used + reserved + max(size, 0) > quota:
+                return {"success": False, "error": "quota_exceeded"}
+            if max_quota != -1 and used + reserved + max(size, 0) > max_quota:
+                return {"success": False, "error": "quota_exceeded"}
+            result = file.adopt_user_file(
+                port_api, uid, hashes, file_cursor, req.get("file_name"))
+        if not result.get("ok"):
+            return {"success": False, "error": result.get("error", "unavailable")}
+        return json.dumps({"success": True, "hash": hashes, "size": result.get("size", 0)},
+                          ensure_ascii=False)
+
     @api('/file/admin_get_all_files', methods=['POST'])
     def admin_get_all_files(req):
         uid = req["uid"]
@@ -5341,6 +5504,11 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "SELECT COUNT(*) FROM file_uploaders WHERE hash = ?", (hashes,)
         )
         metadata["upload_user_count"] = uploaders[0][0] if uploaders else 0
+        lifecycle = (file_cursor.lifecycle_states([hashes]) or {}).get(hashes) or {}
+        state = lifecycle.get("state", "active")
+        metadata["state"] = state
+        metadata["deleted_by"] = lifecycle.get("deleted_by")
+        metadata["can_adopt"] = state == "active"
         return metadata
 
     def send_blob(kind, hashes, target_path, download_name, as_attachment, mimetype):
@@ -6254,12 +6422,14 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             limit = cfg.get("single_group_max_people", 200)
             if limit != -1 and len(members) >= limit:
                 return json.dumps({"success": False, "error": "conflict"})
-            rid = group_cursor.request_join(gid, uid, message=request_message)
-            reviewers = [settings["creater"]] + group_cursor.get_admin_uids(gid)
-            run_notification_side_effect("group.join.request",
-                lambda: notify_users(reviewers, "group.join.request",
-                    "新的入群申请", "{} 申请加入群 {}。".format(format_user_display(uid), settings["groupname"]),
-                    sender=uid, meta={"gid": gid, "rid": rid, "message": request_message}))
+            joined = group_cursor.request_join(gid, uid, message=request_message)
+            rid, request_created = joined if isinstance(joined, tuple) else (joined, True)
+            if request_created:
+                reviewers = [settings["creater"]] + group_cursor.get_admin_uids(gid)
+                run_notification_side_effect("group.join.request",
+                    lambda: notify_users(reviewers, "group.join.request",
+                        "新的入群申请", "{} 申请加入群 {}。".format(format_user_display(uid), settings["groupname"]),
+                        sender=uid, meta={"gid": gid, "rid": rid, "message": request_message}))
             return json.dumps({"rid": rid, "pending": True})
         return json.dumps({"success": False, "error": "forbidden"})
 
@@ -6297,17 +6467,19 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"success": False, "error": "forbidden"})
         # 审批加入
         if policy == "approval" and not is_admin:
-            rid = group_cursor.request_join(gid, invited_uid, inviter_uid=uid,
-                                            message=invite_message)
-            reviewers = [settings["creater"]] + group_cursor.get_admin_uids(gid)
-            run_notification_side_effect("group.join.request",
-                lambda: notify_users(reviewers, "group.join.request",
-                    "新的入群申请", "{} 邀请 {} 加入群 {}，等待审核。".format(format_user_display(uid), format_user_display(invited_uid), settings["groupname"]),
-                    sender=uid, meta={"gid": gid, "rid": rid, "message": invite_message}))
-            run_notification_side_effect("group.invited.pending",
-                lambda: notify_user(invited_uid, "group.invited", "你已被邀请加入群聊",
-                    "{} 邀请你加入群 {}（需审核）。".format(format_user_display(uid), settings["groupname"]),
-                    sender=uid, meta={"gid": gid, "rid": rid}))
+            joined = group_cursor.request_join(
+                gid, invited_uid, inviter_uid=uid, message=invite_message)
+            rid, request_created = joined if isinstance(joined, tuple) else (joined, True)
+            if request_created:
+                reviewers = [settings["creater"]] + group_cursor.get_admin_uids(gid)
+                run_notification_side_effect("group.join.request",
+                    lambda: notify_users(reviewers, "group.join.request",
+                        "新的入群申请", "{} 邀请 {} 加入群 {}，等待审核。".format(format_user_display(uid), format_user_display(invited_uid), settings["groupname"]),
+                        sender=uid, meta={"gid": gid, "rid": rid, "message": invite_message}))
+                run_notification_side_effect("group.invited.pending",
+                    lambda: notify_user(invited_uid, "group.invited", "你已被邀请加入群聊",
+                        "{} 邀请你加入群 {}（需审核）。".format(format_user_display(uid), settings["groupname"]),
+                        sender=uid, meta={"gid": gid, "rid": rid}))
             return json.dumps({"rid": rid, "pending": True})
         # open / invite / admin_invite(管理员) / approval(管理员)
         succeeded = group_cursor.add_member(gid, invited_uid)
@@ -6355,7 +6527,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         uid = req["uid"]
         password = req["password"]
         rid = req["rid"]
-        approved = bool(req.get("approved", False))
+        approved = parse_bool_flag(req.get("approved", False))
         if not verify_user(uid, password):
             return bool_res()[False]
         user_row = get_user_row(uid)
@@ -7638,14 +7810,13 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if rel[2] != 'pending':
             return bool_res()[False]
         if stat == "allow":
-            succeeded = user_cursor.change_relationship(uid, dealt, 'friend')
+            succeeded = user_cursor.change_relationship(uid, dealt, 'friend', expect=['pending'])
             if succeeded:
                 notify_user(dealt, "friend.accepted", "好友申请已通过",
                             "{} 已通过你的好友申请。".format(format_user_display(uid)), sender=uid)
                 send_friend_accepted_greeting(uid, dealt)
         else:
-            user_cursor.delete_relationship(uid, dealt)
-            succeeded = True
+            succeeded = user_cursor.delete_relationship(uid, dealt, expect=['pending'])
         # 申请已处理
         if succeeded:
             try:

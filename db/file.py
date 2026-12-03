@@ -17,7 +17,45 @@ class FileDb(Db):
         elif not columns:
             self.execute("CREATE TABLE file (hash TEXT PRIMARY KEY)")
         self.create_user_file_table()
+        self.create_lifecycle_table()
+        self._create_reference_tables()
+        self._ensure_reference_revoked()
         self.execute("DROP TABLE IF EXISTS file_legacy_v5")
+
+    def create_lifecycle_table(self):
+        """blob"""
+        self.execute("""
+            CREATE TABLE IF NOT EXISTS file_lifecycle (
+                hash TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                deleted_by INTEGER,
+                deleted_at REAL,
+                updated_at REAL NOT NULL
+            )
+        """)
+
+    def _ensure_reference_revoked(self):
+        try:
+            columns = [row[1] for row in self.query("PRAGMA table_info(file_references)")]
+        except Exception:
+            return
+        if "revoked" not in columns:
+            try:
+                self.execute(
+                    "ALTER TABLE file_references ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0"
+                )
+            except Exception:
+                pass
+        try:
+            self.execute(
+                "CREATE INDEX IF NOT EXISTS idx_file_refs_live "
+                "ON file_references(hash, revoked)"
+            )
+        except Exception:
+            pass
+
+    def _create_reference_tables(self):
+        """引用 / GC / 分块 / 媒体表；必须先于 _ensure_reference_revoked 执行。"""
         self.execute("""
             CREATE TABLE IF NOT EXISTS file_uploaders (
                 hash TEXT NOT NULL, uid INTEGER NOT NULL, created_at REAL NOT NULL,
@@ -133,10 +171,10 @@ class FileDb(Db):
                     "INSERT OR IGNORE INTO file_uploaders(hash, uid, created_at) VALUES (?, ?, ?)",
                     (hashes, uid, upload_time),
                 )
-                self.cursor.execute(
-                    "INSERT OR IGNORE INTO file_gc(hash, zero_references_at) VALUES (?, ?)",
-                    (hashes, upload_time),
-                )
+                # 不要在这里写 file_gc
+                # 已存在的 blob 被重新上传/秒传
+                self.cursor.execute("DELETE FROM file_gc WHERE hash = ?", (hashes,))
+                self._set_lifecycle_locked(hashes, "active", uid, upload_time)
                 self.conn.commit()
                 return not file_exists, already_owned
 
@@ -152,25 +190,35 @@ class FileDb(Db):
                     self.conn.commit()
                     return False
                 self.cursor.execute(
-                    """INSERT INTO file_references(hash, source_type, source_id, referrer_uid, created_at, last_referenced_at)
-                       VALUES (?, ?, ?, ?, ?, ?)
+                    """INSERT INTO file_references(hash, source_type, source_id, referrer_uid, created_at, last_referenced_at, revoked)
+                       VALUES (?, ?, ?, ?, ?, ?, 0)
                        ON CONFLICT(hash, source_type, source_id) DO UPDATE SET
-                         referrer_uid = excluded.referrer_uid, last_referenced_at = excluded.last_referenced_at""",
+                         referrer_uid = excluded.referrer_uid,
+                         last_referenced_at = excluded.last_referenced_at,
+                         revoked = 0""",
                     (hashes, source_type, str(source_id), referrer_uid, now, now),
                 )
+                # 新引用只影响「自动清理」的过期判定，不改变文件是否存在的语义。
                 self.cursor.execute("DELETE FROM file_gc WHERE hash = ?", (hashes,))
+                self._set_lifecycle_locked(hashes, "active", referrer_uid or 0, now)
                 self.conn.commit()
                 return True
             return self._execute_with_retry(operation)
 
     def remove_reference(self, hashes: str, source_type: str, source_id: str):
+        """
+        撤销引用
+        """
         now = time.time()
         with self.lock:
             def operation():
                 self.cursor.execute("DELETE FROM file_references WHERE hash = ? AND source_type = ? AND source_id = ?", (hashes, source_type, str(source_id)))
-                self.cursor.execute("SELECT COUNT(*) FROM file_references WHERE hash = ?", (hashes,))
-                if self.cursor.fetchone()[0] == 0:
-                    self.cursor.execute("INSERT OR REPLACE INTO file_gc(hash, zero_references_at) VALUES (?, ?)", (hashes, now))
+                self.cursor.execute("SELECT COUNT(*) FROM file_references WHERE hash = ? AND revoked = 0", (hashes,))
+                live_refs = int(self.cursor.fetchone()[0])
+                if live_refs == 0:
+                    self.cursor.execute(
+                        "INSERT OR REPLACE INTO file_gc(hash, zero_references_at) VALUES (?, ?)",
+                        (hashes, now))
                 self.conn.commit()
                 return True
             return self._execute_with_retry(operation)
@@ -189,31 +237,42 @@ class FileDb(Db):
         rows = self.query("SELECT 1 FROM file_uploaders WHERE hash = ? LIMIT 1", (hashes,))
         return bool(rows)
 
-    def collect_expired_hashes(self, expiry_hours: float, zero_ref_seconds: float = 1800.0):
-        """检查过期文件"""
+    _NO_LIVE_REF = ("NOT EXISTS (SELECT 1 FROM file_references r "
+                    "WHERE r.hash = f.hash AND r.revoked = 0)")
+
+    def collect_expired_hashes(self, expiry_hours: float):
+        """
+        返回可自动清理的 hash
+        """
         now = time.time()
         cutoff = now - max(float(expiry_hours), 0) * 3600
         rows = self.query("""
             SELECT f.hash FROM file f
-            WHERE NOT EXISTS(SELECT 1 FROM file_uploaders u WHERE u.hash = f.hash)
-               OR EXISTS(SELECT 1 FROM file_gc g WHERE g.hash = f.hash AND g.zero_references_at <= ?)
-               OR EXISTS(SELECT 1 FROM file_references r WHERE r.hash = f.hash
-                         GROUP BY r.hash HAVING MAX(r.last_referenced_at) <= ?)
-        """, (now - zero_ref_seconds, cutoff))
+            WHERE {no_live}
+              AND COALESCE(
+                    (SELECT g.zero_references_at FROM file_gc g
+                     WHERE g.hash = f.hash),
+                    (SELECT MAX(u.created_at) FROM file_uploaders u
+                     WHERE u.hash = f.hash),
+                    0) <= ?
+        """.format(no_live=self._NO_LIVE_REF), (cutoff,))
         return [row[0] for row in rows]
 
-    def should_collect(self, hashes : str, expiry_hours: float = 0.0, zero_ref_seconds: float = 1800.0):
-        """复核单个 hash 是否仍满足回收"""
+    def should_collect(self, hashes : str, expiry_hours: float = 0.0):
+        """复核单个 hash"""
         now = time.time()
         cutoff = now - max(float(expiry_hours), 0) * 3600
         rows = self.query("""
             SELECT 1 FROM file f
             WHERE f.hash = ?
-              AND (NOT EXISTS(SELECT 1 FROM file_uploaders u WHERE u.hash = f.hash)
-               OR EXISTS(SELECT 1 FROM file_gc g WHERE g.hash = f.hash AND g.zero_references_at <= ?)
-               OR EXISTS(SELECT 1 FROM file_references r WHERE r.hash = f.hash
-                         GROUP BY r.hash HAVING MAX(r.last_referenced_at) <= ?))
-        """, (hashes, now - zero_ref_seconds, cutoff))
+              AND {no_live}
+              AND COALESCE(
+                    (SELECT g.zero_references_at FROM file_gc g
+                     WHERE g.hash = f.hash),
+                    (SELECT MAX(u.created_at) FROM file_uploaders u
+                     WHERE u.hash = f.hash),
+                    0) <= ?
+        """.format(no_live=self._NO_LIVE_REF), (hashes, cutoff))
         return bool(rows)
 
     def delete_blob_relations(self, hashes: str):
@@ -223,6 +282,8 @@ class FileDb(Db):
                 self.cursor.execute("DELETE FROM file_uploaders WHERE hash = ?", (hashes,))
                 self.cursor.execute("DELETE FROM file_gc WHERE hash = ?", (hashes,))
                 self.cursor.execute("DELETE FROM user_file WHERE hash = ?", (hashes,))
+                # 生命周期
+                self.cursor.execute("DELETE FROM file_lifecycle WHERE hash = ?", (hashes,))
                 self.cursor.execute("DELETE FROM file WHERE hash = ?", (hashes,))
                 self.conn.commit()
             return self._execute_with_retry(operation)
@@ -540,6 +601,33 @@ class FileDb(Db):
         self.execute("UPDATE user_file SET active = FALSE WHERE uid = ? AND hash = ?", (uid, hashes))
 
     def delete_owned_user_file(self, uid : int, hashes : str):
+        """[deprecated] 其实没有什么用，请直接调用 release_ownership
+        """
+        result = self.release_ownership(uid, hashes)
+        return result.get("ok", False), []
+
+    def _set_lifecycle_locked(self, hashes : str, state : str, uid : int, now : float):
+        self.cursor.execute("DELETE FROM file_lifecycle WHERE hash = ?", (hashes,))
+        if state == "active":
+            return
+        self.cursor.execute(
+            """INSERT INTO file_lifecycle(hash, state, deleted_by, deleted_at, updated_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (hashes, state, uid, now, now),
+        )
+
+    def live_reference_count(self, hashes : str) -> int:
+        rows = self.query(
+            "SELECT COUNT(*) FROM file_references WHERE hash = ? AND revoked = 0",
+            (hashes,),
+        )
+        return int(rows[0][0]) if rows else 0
+
+    def release_ownership(self, uid : int, hashes : str) -> dict:
+        """
+        释放所有权
+        """
+        now = time.time()
         with self.lock:
             def operation():
                 self.cursor.execute(
@@ -547,19 +635,97 @@ class FileDb(Db):
                     (uid, hashes),
                 )
                 if self.cursor.fetchone() is None:
-                    return False, []
+                    self.conn.commit()
+                    return {"ok": False, "error": "not_owner"}
 
                 self.cursor.execute(
                     "UPDATE user_file SET active = FALSE WHERE uid = ? AND hash = ?",
                     (uid, hashes),
                 )
-                self.cursor.execute("DELETE FROM file_uploaders WHERE hash = ? AND uid = ?", (hashes, uid))
-                self.cursor.execute("SELECT COUNT(*) FROM file_uploaders WHERE hash = ?", (hashes,))
-                deleted = [(hashes,)] if self.cursor.fetchone()[0] == 0 else []
+                self.cursor.execute(
+                    "DELETE FROM file_uploaders WHERE hash = ? AND uid = ?", (hashes, uid)
+                )
+                self.cursor.execute(
+                    "SELECT COUNT(*) FROM file_uploaders WHERE hash = ?", (hashes,)
+                )
+                uploaders = int(self.cursor.fetchone()[0])
+                self.cursor.execute(
+                    "SELECT COUNT(*) FROM file_references WHERE hash = ? AND revoked = 0",
+                    (hashes,),
+                )
+                live_refs = int(self.cursor.fetchone()[0])
+
+                if uploaders == 0:
+                    self._set_lifecycle_locked(hashes, "pending_delete", uid, now)
+                    self.cursor.execute(
+                        "INSERT OR REPLACE INTO file_gc(hash, zero_references_at) VALUES (?, ?)",
+                        (hashes, now),
+                    )
+                    state = "pending_delete"
+                else:
+                    self._set_lifecycle_locked(hashes, "active", uid, now)
+                    self.cursor.execute("DELETE FROM file_gc WHERE hash = ?", (hashes,))
+                    state = "active"
                 self.conn.commit()
-                return True, deleted
+                return {"ok": True, "state": state,
+                        "uploaders": uploaders, "live_refs": live_refs}
 
             return self._execute_with_retry(operation)
+
+    def adopt_file(self, uid : int, hashes : str, file_name : str, size : int,
+                   mime_type=None, extension=None) -> bool:
+        """
+        转存
+        """
+        now = time.time()
+        with self.lock:
+            def operation():
+                self.cursor.execute("SELECT 1 FROM file WHERE hash = ?", (hashes,))
+                if self.cursor.fetchone() is None:
+                    self.conn.commit()
+                    return False
+                self.cursor.execute(
+                    """INSERT INTO user_file
+                       (uid, hash, file_name, upload_time, active, mime_type, extension, size)
+                       VALUES (?, ?, ?, ?, TRUE, ?, ?, ?)
+                       ON CONFLICT(uid, hash) DO UPDATE SET
+                           file_name = excluded.file_name,
+                           upload_time = excluded.upload_time,
+                           active = TRUE,
+                           mime_type = excluded.mime_type,
+                           extension = excluded.extension,
+                           size = excluded.size""",
+                    (uid, hashes, file_name, now, mime_type, extension, size),
+                )
+                self.cursor.execute(
+                    "INSERT OR IGNORE INTO file_uploaders(hash, uid, created_at) VALUES (?, ?, ?)",
+                    (hashes, uid, now),
+                )
+                self.cursor.execute("DELETE FROM file_gc WHERE hash = ?", (hashes,))
+                self._set_lifecycle_locked(hashes, "active", uid, now)
+                self.conn.commit()
+                return True
+
+            return self._execute_with_retry(operation)
+
+    def lifecycle_states(self, hashes_list) -> dict:
+        """批量读取状态"""
+        hashes_list = [h for h in dict.fromkeys(hashes_list or []) if h]
+        if not hashes_list:
+            return {}
+        result = {}
+        for start in range(0, len(hashes_list), 200):
+            batch = hashes_list[start:start + 200]
+            marks = ",".join("?" * len(batch))
+            try:
+                rows = self.query(
+                    "SELECT hash, state, deleted_by FROM file_lifecycle "
+                    "WHERE hash IN ({})".format(marks), tuple(batch))
+            except Exception:
+                return result
+            for row in rows:
+                result[row[0]] = {"state": row[1], "deleted_by": row[2]}
+        return result
 
     def get_user_files(self, uid : int):
         return self.query(
@@ -588,9 +754,7 @@ class FileDb(Db):
 
     def backfill_missing_sizes(self):
         """
-        回填 user_file 中 size 为 0/NULL 的旧记录。
-        - 优先从 OSS2 的 head_object 获取大小（OSS2 模式下本地无文件）
-        - 否则从本地磁盘文件获取大小（兼容本地存储模式迁移/旧数据）
+        回填 user_file size 
         返回回填的记录数。
         """
         import oss_store
@@ -632,7 +796,7 @@ class FileDb(Db):
         return os.path.getsize(path) if os.path.isfile(path) else 0
 
     def get_blob_info(self, hashes : str):
-        """按 hash 取任一 active owner 行的元数据（秒传时把既有内容信息带给新登记方）"""
+        """按 hash 取 active owner 元数据"""
         rows = self.query(
             "SELECT file_name, extension, mime_type, size FROM user_file "
             "WHERE hash = ? AND active = TRUE ORDER BY upload_time LIMIT 1",
@@ -760,11 +924,15 @@ class FileDb(Db):
             return self._execute_with_retry(operation)
 
     def increment_upload_user_count(self, hashes : str):
-        """不要管这个，现在用不上了（file_uploaders 和 register_upload()）"""
+        """
+        [deprecated]
+        不要管这个，现在用不上了（file_uploaders 和 register_upload()）"""
         return self.file_exists(hashes)
 
     def decrement_upload_user_count(self, hashes : str):
-        """不要管这个，请使用 remove_uploader()"""
+        """
+        [deprecated]
+        不要管这个，请使用 remove_uploader()"""
         return []
 
     def file_exists(self, hashes : str):
@@ -777,6 +945,16 @@ class FileDb(Db):
 
     def query_sender_files(self, sender : int):
         return self.query("SELECT hash FROM user_file WHERE uid = ? AND active = TRUE", (sender,))
+
+    def release_all_for_user(self, uid : int):
+        rows = self.query(
+            "SELECT hash FROM user_file WHERE uid = ? AND active = TRUE", (uid,))
+        affected = []
+        for (hashes,) in rows:
+            result = self.release_ownership(uid, hashes)
+            if result.get("ok"):
+                affected.append((hashes, result.get("state")))
+        return affected
 
     def clean_sender_files(self, sender : int):
         with self.lock:

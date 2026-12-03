@@ -229,11 +229,13 @@ class MessagesDb(Db):
                         forwarded: int = -1, duration: int = None,
                      mentioned_uids=(), add_file_reference=None,
                      remove_file_reference=None) -> dict:
-        send_time = time.time()
+        send_time = None
         mentioned_uids = {int(uid) for uid in mentioned_uids}
         _IntegrityError = self.dialect.IntegrityError
         with self.lock:
             def operation():
+                nonlocal send_time
+                send_time = time.time()
                 room_key = self.room_key_of(sender_uid, receiver_uid, group_id)
                 reference_added = False
                 try:
@@ -883,9 +885,6 @@ class MessagesDb(Db):
                          self.build_event_content("message.recalled", target_mid=mid),
                          self.EVENT_CONTENT_TYPE, time.time(), room_key, room_seq + 1),
                     )
-                    # 同上：撤回产生的墓碑只是抬水位，不算「读过别人的消息」
-                    self._advance_read_watermark_locked(
-                        deleted_by, room_key, room_seq + 1, event_mid, genuine=False)
                 self.conn.commit()
                 return room_seq
             return self._execute_with_retry(operation)

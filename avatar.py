@@ -1,5 +1,6 @@
 from os import path, makedirs, remove, replace
 import base64
+import binascii
 import io
 from tempfile import NamedTemporaryFile
 
@@ -47,15 +48,38 @@ def _write_asset(target_path : str, payload : bytes):
             pass
 
 
-def _decode_image(file_b64 : str):
-    from PIL import Image
+MAX_AVATAR_EDGE = 512
 
+
+def _decode_image(file_b64 : str):
+    import warnings
+    from PIL import Image, ImageOps
+
+    Image.MAX_IMAGE_PIXELS = 40_000_000
     try:
-        payload = base64.b64decode(file_b64)
-        with Image.open(io.BytesIO(payload)) as image:
-            image.verify()
-        return payload
-    except (OSError, TypeError, ValueError, Image.DecompressionBombError) as exc:
+        payload = base64.b64decode(file_b64, validate=True)
+    except (binascii.Error, ValueError, TypeError) as exc:
+        raise ValueError("无效图片格式") from exc
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(payload)) as probe:
+                probe.verify()
+            with Image.open(io.BytesIO(payload)) as image:
+                if (image.format or "").upper() == "GIF" and getattr(image, "n_frames", 1) > 1:
+                    return payload
+                image = ImageOps.exif_transpose(image)
+                if image.mode in ("P", "LA"):
+                    image = image.convert("RGBA")
+                elif image.mode not in ("RGB", "RGBA"):
+                    image = image.convert("RGB")
+                if max(image.size) > MAX_AVATAR_EDGE:
+                    image.thumbnail((MAX_AVATAR_EDGE, MAX_AVATAR_EDGE), Image.LANCZOS)
+                out = io.BytesIO()
+                image.save(out, format="PNG", optimize=True)
+                return out.getvalue()
+    except (OSError, TypeError, ValueError, Image.DecompressionBombError,
+            Image.DecompressionBombWarning) as exc:
         raise ValueError("无效图片格式") from exc
 
 

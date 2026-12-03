@@ -100,12 +100,12 @@ class UserDb(Db):
                         return False
                     if email:
                         self.cursor.execute(
-                            "INSERT INTO users (uid, username, pwd_hash, create_time, email, stat, public_email) VALUES (?, ?, ?, ?, ?, ?, 0)",
+                            "INSERT INTO users (uid, username, pwd_hash, create_time, email, stat, public_email) VALUES (?, ?, ?, ?, ?, ?, 1)",
                             (uid, username, pwd_hash, create_time, email, stat),
                         )
                     else:
                         self.cursor.execute(
-                            "INSERT INTO users (uid, username, pwd_hash, create_time, stat, public_email) VALUES (?, ?, ?, ?, ?, 0)",
+                            "INSERT INTO users (uid, username, pwd_hash, create_time, stat, public_email) VALUES (?, ?, ?, ?, ?, 1)",
                             (uid, username, pwd_hash, create_time, stat),
                         )
                     self.conn.commit()
@@ -302,7 +302,7 @@ class UserDb(Db):
         sign TEXT,
         introduction TEXT,
         auth_version INTEGER DEFAULT 0,
-        public_email INTEGER NOT NULL DEFAULT 0,
+        public_email INTEGER NOT NULL DEFAULT 1,
         show_read_status INTEGER NOT NULL DEFAULT 1,
         show_online_status INTEGER NOT NULL DEFAULT 1
     )
@@ -527,6 +527,13 @@ class UserDb(Db):
                         _INSERT_TOKEN,
                         (access_token["jti"], uid, access_token["iat"], access_token["exp"], None, None),
                     )
+                    self.cursor.execute(
+                        "DELETE FROM tokens WHERE uid = ? AND expires_at <= ?", (uid, now))
+                    rows = self.cursor.execute(
+                        "SELECT jti FROM tokens WHERE uid = ? ORDER BY issued_at DESC", (uid,)
+                    ).fetchall()
+                    for (stale_jti,) in rows[64:]:
+                        self.cursor.execute("DELETE FROM tokens WHERE jti = ?", (stale_jti,))
                 self.conn.commit()
                 return rotated
 
@@ -932,18 +939,35 @@ class UserDb(Db):
         )
         return [int(r[0]) for r in rows]
 
-    def change_relationship(self, uida, uidb, newrelationship):
+    def change_relationship(self, uida, uidb, newrelationship, expect=None):
+        """更新好友关系"""
         if newrelationship not in ['pending', 'blocked', 'friend']:
             return False
 
         if uida > uidb:
             uida, uidb = uidb, uida
-            
-        self.execute("UPDATE friendship SET relationship = ? WHERE user1 = ? and user2 = ?", (newrelationship, uida, uidb))
-        return True
+
+        with self.lock:
+            def operation():
+                sql = "UPDATE friendship SET relationship = ? WHERE user1 = ? and user2 = ?"
+                params = [newrelationship, uida, uidb]
+                if expect:
+                    expected = list(expect)
+                    sql += " AND relationship IN ({})".format(
+                        ",".join("?" * len(expected)))
+                    params.extend(expected)
+                if newrelationship == 'friend':
+                    # 任一方向拉黑
+                    sql += (" AND COALESCE(blocked_by_user1, FALSE) = FALSE"
+                            " AND COALESCE(blocked_by_user2, FALSE) = FALSE")
+                self.cursor.execute(sql, tuple(params))
+                changed = self.cursor.rowcount == 1
+                self.conn.commit()
+                return changed
+            return self._execute_with_retry(operation)
     
     def pending_friend(self, uida, uidb, adder, message: str = ''):
-        """好友申请：未拉黑即可申请；始终只保留一条最新 pending。
+        """好友申请：未拉黑即可申请
 
         返回：
           'created' —— 首次申请（新行）
@@ -993,7 +1017,9 @@ class UserDb(Db):
             return self._execute_with_retry(operation)
 
     def list_pending_requests(self, uid: int) -> list:
-        """返回发给该用户的待处理好友申请（对方发起、自己尚未处理），按时间倒序。"""
+        """
+        发给该用户的待处理好友申请（对方发起、自己尚未处理）
+        时间倒序"""
         rows = self.query(
             "SELECT user1, user2, adder, request_message, request_at FROM friendship "
             "WHERE relationship = 'pending' AND (user1 = ? OR user2 = ?)",
@@ -1013,7 +1039,7 @@ class UserDb(Db):
         return result
 
     def set_blocked(self, uida, uidb, blocker) -> bool:
-        """拉黑：写 blocked 关系并标记拉黑方；已有关系（含 pending/friend）被覆盖。"""
+        """拉黑"""
         if uida == uidb or blocker not in (uida, uidb):
             return False
         lo, hi = (uida, uidb) if uida < uidb else (uidb, uida)
@@ -1042,9 +1068,8 @@ class UserDb(Db):
             return self._execute_with_retry(operation)
 
     def unset_blocked(self, uida, uidb, blocker) -> bool:
-        """解除拉黑：清除自己的拉黑标记；双方均无标记时删除整行（可重新申请）。
-
-        对不存在或非 blocked 的关系是幂等空操作（返回 True）。
+        """
+        解除拉黑
         """
         if uida == uidb or blocker not in (uida, uidb):
             return False
@@ -1112,10 +1137,22 @@ class UserDb(Db):
                 return True
             return self._execute_with_retry(operation)
 
-    def delete_relationship(self, uida, uidb):
+    def delete_relationship(self, uida, uidb, expect=None):
         if uida > uidb:
             uida, uidb = uidb, uida
-        self.execute("DELETE FROM friendship WHERE user1 = ? AND user2 = ?", (uida, uidb))
+        sql = "DELETE FROM friendship WHERE user1 = ? AND user2 = ?"
+        params = [uida, uidb]
+        if expect:
+            expected = list(expect)
+            sql += " AND relationship IN ({})".format(",".join("?" * len(expected)))
+            params.extend(expected)
+        with self.lock:
+            def operation():
+                self.cursor.execute(sql, tuple(params))
+                changed = self.cursor.rowcount == 1
+                self.conn.commit()
+                return changed
+            return self._execute_with_retry(operation)
 
     def change_pwd(self, uid : int, new_pwd : str):
         return self.update_user(uid, password=new_pwd)
@@ -1277,7 +1314,7 @@ class UserDb(Db):
         self.execute("UPDATE users SET sign = ? where uid = ?", (new_sign, oped))
 
     def set_public_email(self, uid : int, public : bool) -> bool:
-        """设置是否对外公开邮箱。"""
+        """设置是否对外公开邮箱"""
         self.execute(
             "UPDATE users SET public_email = ? WHERE uid = ?",
             (1 if public else 0, uid),
@@ -1285,7 +1322,7 @@ class UserDb(Db):
         return True
 
     def set_show_read_status(self, uid: int, show: bool) -> bool:
-        """设置是否向他人展示自己的已读状态（默认展示）。"""
+        """设置是否向他人展示自己的已读状态（默认展示）"""
         self.execute(
             "UPDATE users SET show_read_status = ? WHERE uid = ?",
             (1 if show else 0, uid),
@@ -1293,7 +1330,7 @@ class UserDb(Db):
         return True
 
     def set_show_online_status(self, uid: int, show: bool) -> bool:
-        """设置是否向好友展示自己的在线状态（默认展示）。"""
+        """设置是否向好友展示自己的在线状态（默认展示）"""
         self.execute(
             "UPDATE users SET show_online_status = ? WHERE uid = ?",
             (1 if show else 0, uid),
@@ -1301,10 +1338,7 @@ class UserDb(Db):
         return True
 
     def get_show_status_flags(self, uids) -> dict:
-        """批量读取用户的隐私状态开关。
-
-        返回 {uid: {"show_read_status": bool, "show_online_status": bool}}；
-        未包含的 uid 视为缺省（展示），可由调用方按需回退。
+        """批量读取用户隐私状态
         """
         uid_list = sorted({int(u) for u in uids})
         if not uid_list:

@@ -151,7 +151,8 @@ CREATE TABLE IF NOT EXISTS notification_meta (
         with self.lock:
             def operation():
                 marker = self.cursor.execute(
-                    "SELECT value FROM notification_meta WHERE key = 'transient_purged'"
+                    "SELECT value FROM notification_meta WHERE {} = 'transient_purged'".format(
+                        self._meta_key)
                 ).fetchone()
                 if marker:
                     self.conn.commit()
@@ -173,8 +174,8 @@ CREATE TABLE IF NOT EXISTS notification_meta (
                         tuple(target_ids),
                     )
                 self.cursor.execute(
-                    "INSERT OR REPLACE INTO notification_meta(key, value) "
-                    "VALUES ('transient_purged', '1')"
+                    "INSERT OR REPLACE INTO notification_meta({}, value) "
+                    "VALUES ('transient_purged', '1')".format(self._meta_key)
                 )
                 self.conn.commit()
                 return len(target_ids)

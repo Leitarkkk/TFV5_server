@@ -87,15 +87,15 @@ def sha256(data : str | bytes) -> str:
 
     return sha256_hash.hexdigest()
 
+def ensure_storage_dirs(port_api : int):
+    for relative in ("file", "sticker", "tmp", "thumb"):
+        directory = "res/{}/{}".format(port_api, relative)
+        if not os.path.exists(directory):
+            os.makedirs(directory, exist_ok=True)
+
+
 def init(port_api : int):
-    if not os.path.exists("res/{}/file".format(port_api)):
-        os.makedirs("res/{}/file".format(port_api))
-    if not os.path.exists("res/{}/sticker".format(port_api)):
-        os.makedirs("res/{}/sticker".format(port_api))
-    if not os.path.exists(tmp_dir(port_api)):
-        os.makedirs(tmp_dir(port_api))
-    if not os.path.exists(thumb_dir(port_api)):
-        os.makedirs(thumb_dir(port_api))
+    ensure_storage_dirs(port_api)
     with FileDb("res/{}/file/file.db".format(port_api), port_api) as file_cursor:
         file_cursor.create_file_db()
 
@@ -345,41 +345,73 @@ def instant_upload_file(port_api : int, uid : int, file_hash : str, file_name : 
 
 
 def dereference_file(port_api : int, uid : int, hashes : str, file_cursor : FileDb, file_last_time : float = 72.0):
+    """
+    [deprecated] 已等价于 delete_user_file
+    请勿使用
+    """
     return delete_user_file(port_api, uid, hashes, file_cursor)
 
 
+def _drop_blob(port_api : int, hashes : str, file_cursor : FileDb):
+    file_cursor.delete_blob_relations(hashes)
+    _remove_media_locked(port_api, hashes, file_cursor)
+    if oss_store.is_oss_enabled(port_api):
+        oss_store.delete_from_oss(port_api, "file", hashes)
+    target_path = file_path(port_api, hashes)
+    if os.path.isfile(target_path):
+        oss_store.safe_remove(target_path)
+
+
 def delete_user_file(port_api : int, uid : int, hashes : str, file_cursor : FileDb):
-    with _storage_lock(port_api, "blob", hashes):
-        succeeded, deleted = file_cursor.delete_owned_user_file(uid, hashes)
-        if not succeeded:
-            return False
-        # 存储空间回收
-        if deleted:
-            file_cursor.delete_blob_relations(hashes)
-            _remove_media_locked(port_api, hashes, file_cursor)
-            if oss_store.is_oss_enabled(port_api):
-                oss_store.delete_from_oss(port_api, "file", hashes)
-            target_path = file_path(port_api, hashes)
-            if os.path.isfile(target_path):
-                oss_store.safe_remove(target_path)
+    """
+    删除自己文件：释放所有权
+    所有权全部释放：删除
+    文件手动删除不受引用影响
+    """
+    result = file_cursor.release_ownership(uid, hashes)
+    if not result.get("ok"):
+        return False
+    if result.get("state") == "pending_delete":
+        with _storage_lock(port_api, "blob", hashes):
+            if file_cursor.has_uploader(hashes):
+                return True
+            _drop_blob(port_api, hashes, file_cursor)
     return True
 
 
+def adopt_user_file(port_api : int, uid : int, hashes : str, file_cursor : FileDb,
+                    file_name : str = None):
+    present = os.path.isfile(file_path(port_api, hashes))
+    if not present and oss_store.is_oss_enabled(port_api):
+        present = oss_store.get_size_from_oss(port_api, "file", hashes) > 0
+    if not present or not file_cursor.file_exists(hashes):
+        return {"ok": False, "error": "file_unavailable"}
+    info = file_cursor.get_blob_info(hashes) or {}
+    size = int(info.get("size") or 0) or file_cursor.get_file_size(hashes) or 0
+    with _storage_lock(port_api, "blob", hashes):
+        if not file_cursor.file_exists(hashes):
+            return {"ok": False, "error": "file_unavailable"}
+        adopted = file_cursor.adopt_file(
+            uid, hashes,
+            file_name or info.get("file_name") or hashes,
+            size, info.get("mime_type"), info.get("extension"),
+        )
+    if not adopted:
+        return {"ok": False, "error": "file_unavailable"}
+    return {"ok": True, "size": size}
+
+
 def clean_user_files(port_api : int, uid : int, file_cursor : FileDb):
-    rows = file_cursor.clean_sender_files(uid) or []
-    for row in rows:
-        hashes = row[0]
+    """账号注销/删除"""
+    rows = file_cursor.release_all_for_user(uid) or []
+    for hashes, state in rows:
+        if state != "pending_delete":
+            continue
         with _storage_lock(port_api, "blob", hashes):
             if file_cursor.has_uploader(hashes):
                 continue
-            file_cursor.delete_blob_relations(hashes)
-            _remove_media_locked(port_api, hashes, file_cursor)
-            if oss_store.is_oss_enabled(port_api):
-                oss_store.delete_from_oss(port_api, "file", hashes)
-            target_path = file_path(port_api, hashes)
-            if os.path.isfile(target_path):
-                oss_store.safe_remove(target_path)
-    return rows
+            _drop_blob(port_api, hashes, file_cursor)
+    return [(hashes,) for hashes, _ in rows]
 
 
 def collect_expired(port_api: int, sticker_cursor,  file_cursor: FileDb, file_last_time: float = 0.0):
@@ -416,10 +448,7 @@ def force_delete_file(port_api : int, hashes : str, file_cursor : FileDb):
             oss_store.safe_remove(target_path)
 
 
-# Experimental: streaming chunked upload for large files (resume + integrity check).
-# Task state lives in file.db (chunk_upload_tasks / chunk_upload_parts), part files in
-# res/<port>/tmp/. Hardened vs the original #5 draft: DB-tracked chunks, incremental hash,
-# per-file size ceiling, uid-scoped tasks, concurrent-upload limit, idempotent finalize.
+# 别问我这是什么，我才发现，可能是某人 AI 的分块上传
 def chunked_upload_file(port_api : int, uid : int, file_name : str, chunk_index : int,
                         chunk_total : int, chunk_data_b64 : str, file_id : str = None,
                         file_cursor : FileDb = None, expected_hash : str = None, *,

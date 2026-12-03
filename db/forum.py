@@ -178,18 +178,17 @@ class ForumDb(Db):
         except self.dialect.IntegrityError:
             return None
 
-    def get_comments(self, fid, pid):
-        return self.query(
-            "SELECT time_stamp, uid, content FROM post_comments "
-            "WHERE fid = ? AND pid = ? ORDER BY created_at ASC, time_stamp ASC",
-            (int(fid), int(pid)),
-        )
+    def get_comments(self, fid, pid, limit=None, offset=0):
+        sql = ("SELECT time_stamp, uid, content FROM post_comments "
+               "WHERE fid = ? AND pid = ? ORDER BY created_at ASC, time_stamp ASC")
+        params = [int(fid), int(pid)]
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([int(limit), max(int(offset), 0)])
+        return self.query(sql, tuple(params))
 
     def delete_comment(self, fid, pid, time_stamp, can_delete=None):
-        """删除一条评论，返回被删评论的作者 uid；不存在或无权限返回 None。
-
-        can_delete(creator) 在同一个事务里对「读出来的作者」求值，权限判断与删除
-        之间没有窗口（此前是先 get_comment_creator 再单独删除）。
+        """删除一条评论
         """
         time_stamp = str(time_stamp)
 
@@ -295,11 +294,19 @@ class ForumDb(Db):
 
         return fid
     
+    @staticmethod
+    def _escape_like(value) -> str:
+        """通配符转义"""
+        return (str(value).replace("\\", "\\\\")
+                .replace("%", "\\%").replace("_", "\\_"))
+
     def query_forum_fid(self, fid):
         return self.query("SELECT * FROM forums WHERE fid = ?", (fid,))
     
     def query_forum_forumname(self, forumname):
-        return self.query("SELECT * FROM forums WHERE forumname LIKE ?", ('%' + forumname + '%', ))
+        return self.query(
+            "SELECT * FROM forums WHERE forumname LIKE ? ESCAPE '\\'",
+            ('%' + self._escape_like(forumname) + '%',))
     
     def query_forum_creater(self, creater : int):
         return self.query("SELECT * FROM forums WHERE creater = ?", (creater,))
@@ -308,10 +315,14 @@ class ForumDb(Db):
         return self.query("SELECT * FROM contents WHERE pid = ? and fid = ?", (pid, fid))
     
     def query_post_title(self, fid : int, title : str):
-        return self.query("SELECT * FROM contents WHERE fid = ? and title LIKE ?", (fid, '%' + title + '%',))
+        return self.query(
+            "SELECT * FROM contents WHERE fid = ? and title LIKE ? ESCAPE '\\'",
+            (fid, '%' + self._escape_like(title) + '%'))
     
     def query_post_content(self, fid : int, content : str):
-        return self.query("SELECT * FROM contents WHERE fid = ? and content LIKE ?", (fid, '%' + content + '%', ))
+        return self.query(
+            "SELECT * FROM contents WHERE fid = ? and content LIKE ? ESCAPE '\\'",
+            (fid, '%' + self._escape_like(content) + '%'))
     
     def query_post_sender(self, fid : int, sender : int):
         return self.query("SELECT * FROM contents WHERE fid = ? and creater = ?", (fid, sender, ))
@@ -320,9 +331,7 @@ class ForumDb(Db):
         return self.query("SELECT * FROM contents WHERE fid = ?", (fid, ))
 
     def query_posts_page(self, fid, before_pid=None, limit=None):
-        """按 pid 游标分页；limit=None 时保持旧的“返回全部”行为。
-
-        返回 (rows, has_more)，rows 内按 pid 升序，便于客户端直接追加。
+        """按 pid 游标分页
         """
         where = "fid = ?"
         params = [fid]

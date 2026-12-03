@@ -677,18 +677,63 @@ class PostgreSQLDialect(SQLDialect):
             raise ImportError(
                 "psycopg2 is required for PostgreSQL support. Install: pip install psycopg2-binary"
             )
-        conn = psycopg2.connect(
+        database = dsn.get("database", "touchfish_v5")
+        params = dict(
             host=dsn.get("host", "localhost"),
             port=int(dsn.get("port", 5432)),
             user=dsn["user"],
             password=dsn["password"],
-            dbname=dsn.get("database", "touchfish_v5"),
+            dbname=database,
         )
+        conn = self._connect_or_create_database(psycopg2, dsn, database, params)
         conn.set_isolation_level(
             psycopg2.extensions.ISOLATION_LEVEL_READ_COMMITTED
         )
         conn.autocommit = False
         return conn
+
+    @staticmethod
+    def _connect_or_create_database(psycopg2, dsn, database, params):
+        try:
+            return psycopg2.connect(**params)
+        except UnicodeDecodeError:
+            failure = "server returned a non-UTF-8 error message"
+        except psycopg2.OperationalError as exc:
+            text = str(exc)
+            if getattr(exc, "pgcode", None) != "3D000" and "does not exist" not in text:
+                raise
+            failure = text
+
+        if database == "postgres":
+            raise RuntimeError("PostgreSQL 连接失败（无法连接 postgres）：{}".format(failure))
+
+        admin = None
+        try:
+            admin = psycopg2.connect(
+                host=dsn.get("host", "localhost"),
+                port=int(dsn.get("port", 5432)),
+                user=dsn["user"],
+                password=dsn["password"],
+                dbname="postgres",
+            )
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(
+                "PostgreSQL 连接失败：请检查 pg_hba.conf 配置与数据库是否存在！"
+            ) from exc
+        try:
+            admin.autocommit = True
+            with admin.cursor() as cursor:
+                cursor.execute("SELECT 1 FROM pg_database WHERE datname = %s", (database,))
+                if cursor.fetchone() is None:
+                    safe_name = database.replace('"', '""')
+                    cursor.execute('CREATE DATABASE "{}"'.format(safe_name))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "PostgreSQL 数据库 {} 不存在且自动创建失败：{}".format(database, exc)
+            ) from exc
+        finally:
+            admin.close()
+        return psycopg2.connect(**params)
 
     def lastrowid(self, cursor, rowcount: int = 0, sql_upper: str = "",
                   connection=None) -> int:

@@ -362,6 +362,7 @@ class GroupDb(Db):
         )
         rows = self.query(
             "SELECT * FROM groups WHERE groupname LIKE ? ESCAPE '\\' "
+            "AND searchable = 1 "
             "ORDER BY gid ASC LIMIT 50",
             ('%' + escaped + '%',),
         )
@@ -713,8 +714,8 @@ class GroupDb(Db):
         return True
 
     def request_join(self, gid: int, uid: int, inviter_uid: int = 0,
-                     message: str = '') -> int:
-        """创建入群申请；已有 pending 时只更新最新留言与时间（保留原 rid，不新增行）。"""
+                     message: str = '') -> tuple:
+        """创建入群申请"""
         with self.lock:
             def operation():
                 self.cursor.execute(
@@ -728,7 +729,7 @@ class GroupDb(Db):
                         (message, time.time(), existing[0]),
                     )
                     self.conn.commit()
-                    return existing[0]
+                    return existing[0], False
                 self.cursor.execute(
                     """INSERT INTO join_requests (gid, uid, inviter_uid, status, request_time, message)
                        VALUES (?, ?, ?, 'pending', ?, ?)""",
@@ -736,7 +737,7 @@ class GroupDb(Db):
                 )
                 rid = self.cursor.lastrowid
                 self.conn.commit()
-                return rid
+                return rid, True
 
             return self._execute_with_retry(operation)
 
