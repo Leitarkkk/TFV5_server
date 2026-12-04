@@ -48,6 +48,9 @@ from error_codes import legacy_bool_text
 def bool_res() -> tuple:
     return (legacy_bool_text(False), legacy_bool_text(True))
 
+# 工单类型
+TICKET_TYPE_LABELS = {"report": "举报", "consult": "咨询", "appeal": "申诉"}
+
 # 端点级内存限流：按 (uid, bucket) 计数，各端点各占一个桶
 _rate_limit_lock = threading.Lock()
 _rate_limit_hits: dict = {}
@@ -246,6 +249,16 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 # 避免每个请求 4 次往返。
                 row = user_cursor.resolve_session_identity(uid, jti, sid)
                 if row is None:
+                    # 会话可能不是"过期"，而是被登录上限挤掉或被其他设备登出。
+                    # 给出可区分的错误码，客户端才能提示正确原因而不是"无法连接"。
+                    ended = (user_cursor.session_end_reason(sid, uid)
+                             if user_cursor is not None else None)
+                    if ended == "session_limit":
+                        return False, {"error": "session_replaced"}
+                    if ended == "device_management":
+                        return False, {"error": "session_revoked"}
+                    if ended == "admin_revoke":
+                        return False, {"error": "session_terminated"}
                     return False, {"error": "token_expired"}
                 auth_version = int(row[1])
                 if int(payload.get("av", -1)) != auth_version:
@@ -1611,8 +1624,6 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         row = get_user_row(uid)
         if row is None:
             return "auth_failed"
-        # 先清历史遗留的 banned 再判定：旧数据的封禁状态没有对应处罚记录，
-        # 若不在登录入口清理，这些账号既登不进来、也进不到能触发清理的页面。
         if row[4] == "banned":
             _sweep_legacy_ban(uid)
             row = get_user_row(uid)
@@ -1668,7 +1679,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 oldest_sid = user_cursor.get_oldest_session(uid)
                 if not oldest_sid:
                     return {"error": "token_limit_reached"}
-                user_cursor.revoke_session(oldest_sid, uid)
+                user_cursor.revoke_session(oldest_sid, uid, reason="session_limit")
                 revoked_oldest_sid = oldest_sid
 
             # 签发 refresh token 并建立 session
@@ -1699,9 +1710,11 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             )
         except Exception as error:
             print("[ERR] 签发 JWT 失败: {}".format(error))
+            # 签发失败的回滚：会话从未下发给客户端，reason 保持空（不会被任何设备读到）
             user_cursor.revoke_session(session_id, uid)
             return {"error": "auth_failed"}
         if not user_cursor.issue_token(payload["jti"], uid, payload["iat"], payload["exp"], ip=client_ip, ua=user_agent):
+            # 同上：登记失败的回滚，没有客户端持有该会话
             user_cursor.revoke_session(session_id, uid)
             return {"error": "auth_failed"}
 
@@ -1729,8 +1742,17 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if not row:
             return {"error": "auth_failed"}
         (session_id, uid, _created, _last_seen, expires_at, _version,
-         revoked_at, _ip, _ua, _device_id, _location) = row
-        if revoked_at is not None or expires_at <= now:
+         revoked_at, _ip, _ua, _device_id, _location, revoked_reason) = row
+        if revoked_at is not None:
+            # 会话已被撤销
+            if revoked_reason == "session_limit":
+                return {"error": "session_replaced"}
+            if revoked_reason == "device_management":
+                return {"error": "session_revoked"}
+            if revoked_reason == "admin_revoke":
+                return {"error": "session_terminated"}
+            return {"error": "auth_failed"}
+        if expires_at <= now:
             return {"error": "auth_failed"}
         if _active_ban(uid) is not None:
             return {"error": "account_banned"}
@@ -2002,7 +2024,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return {"error": "current_session"}
         if not user_cursor.session_is_active(session_id, uid):
             return {"error": "not_found"}
-        user_cursor.revoke_session(session_id, uid)
+        user_cursor.revoke_session(session_id, uid, reason="device_management")
         if not run_critical_side_effect(
             "disconnect_session_owner",
             lambda: instant_contact.disconnect_session(session_id)
@@ -2023,8 +2045,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return {"error": "forbidden"}
         target_uid = req.get("target_uid")
         if target_uid is not None:
-            # 管理员操作目标用户
-            user_cursor.revoke_sessions(uid)
+            # 管理员操作目标用户：属于强制下线，不是用户自己在别处退出
+            user_cursor.revoke_sessions(uid, reason="admin_revoke")
             if not run_critical_side_effect(
                 "disconnect_user_owner",
                 lambda: instant_contact.disconnect_user(uid)
@@ -2036,7 +2058,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         for session_id, *_rest in user_cursor.list_sessions(uid):
             if session_id == current_sid:
                 continue
-            user_cursor.revoke_session(session_id, uid)
+            user_cursor.revoke_session(session_id, uid, reason="device_management")
             if not run_critical_side_effect(
                 "disconnect_session_owner",
                 lambda sid=session_id: instant_contact.disconnect_session(sid)
@@ -2126,7 +2148,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return {"error": "current_session"}
         if not user_cursor.session_is_active(session_id, uid):
             return {"error": "not_found"}
-        user_cursor.revoke_session(session_id, uid)
+        user_cursor.revoke_session(session_id, uid, reason="device_management")
         if not run_critical_side_effect(
             "disconnect_session_owner",
             lambda: instant_contact.disconnect_session(session_id)
@@ -2144,7 +2166,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return {"success": True}
         sid = identity.get("sid")
         if sid:
-            user_cursor.revoke_session(sid, identity["uid"])
+            user_cursor.revoke_session(sid, identity["uid"], reason="logout")
             run_critical_side_effect(
                 "disconnect_session_owner",
                 lambda: instant_contact.disconnect_session(sid)
@@ -2213,7 +2235,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             session_id = row[0]
             sess_device_id = row[7]
             if sess_device_id == device_id:
-                user_cursor.revoke_session(session_id, uid)
+                user_cursor.revoke_session(session_id, uid, reason="device_management")
                 if not run_critical_side_effect(
                     "disconnect_session_owner",
                     lambda sid=session_id: instant_contact.disconnect_session(sid)
@@ -2811,7 +2833,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
     @api("/auth/change_privacy", methods=["POST"])
     def change_privacy(req):
-        """修改隐私开关（已读状态、在线状态）
+        """
+        修改隐私开关（已读状态、在线状态）
         """
         uid = req["uid"]
         password = req["password"]
@@ -2891,7 +2914,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         更新端点速率限制配置。
         仅 root 用户可操作。
         
-        请求体示例：
+        示例：
         {
             "uid": 0,
             "password": "xxx",
@@ -4599,7 +4622,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         )
         notify_users([row[0] for row in reviewer_rows if row[0] != uid],
                      "ticket.pending", "新的工单",
-                     "有一张{}工单《{}》等待处理。".format(ticket_type, title),
+                     "有一张{}工单《{}》等待处理。".format(
+                         TICKET_TYPE_LABELS.get(ticket_type, ticket_type), title),
                      sender=uid, meta={"ticket_id": ticket_id,
                                        "ticket_type": ticket_type})
         return {"success": True, "ticket_id": ticket_id}
@@ -4706,8 +4730,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 "SELECT uid FROM users WHERE stat IN ('admin', 'root')"
             )
             notify_users([r[0] for r in reviewer_rows if r[0] != uid],
-                         "ticket.pending", "工单有新消息",
-                         "工单《{}》收到举报人的补充说明。".format(row[5]),
+                         "ticket.pending", "工单有更新",
+                         "工单《{}》有新消息，请及时查看。".format(row[5]),
                          sender=uid, meta={"ticket_id": ticket_id})
         return json.dumps({"success": True}, ensure_ascii=False)
 

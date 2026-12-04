@@ -1,8 +1,8 @@
-# TouchFishServer V5 Api 文档，主页面
+# TouchFishServer V5 API 文档，主页面
 
-欢迎参阅 TouchFish V5 Api 文档（对于 TouchFishServer V5，下简称 TFV5），对于查阅你需要使用的 Api 前，请仔细阅读该文档，以免造成不必要的误解和麻烦。
+欢迎参阅 TouchFish V5 API 文档（对于 TouchFishServer V5，下简称 TFV5），对于查阅你需要使用的 API 前，请仔细阅读该文档，以免造成不必要的误解和麻烦。
 
-本文章主要介绍 TFV5 api 中的约定俗成以及加密规定，作为所有 API 的基础。
+本文章主要介绍 TFV5 API 中的约定俗成以及加密规定，作为所有 API 的基础。
 
 因为 TFV5 API 体系较为庞大，如有问题可在 Github 上或 TF 群里咨询。
 
@@ -44,7 +44,7 @@
 
 ## 获取服务器的 RSA 公钥
 
-持有 RSA 公钥是访问 TFV5 api 的必要前提，否则你将无法访问大部分的 TFV5 api（因为它们都需要加密）。
+持有 RSA 公钥是访问 TFV5 API 的必要前提，否则你将无法访问大部分的 TFV5 API（因为它们都需要加密）。
 
 以下是获取 RSA 公钥的 API：
 
@@ -62,11 +62,11 @@
 > 若 `jwt_issuer` 不是 `http(s)` 绝对 URL（如默认的 `"7001"`），该端点返回 `404 issuer_not_configured`。
 > 详见[账号文档](auth.md)与 [JWT Keys](../jwt_keys.md)。
 
-## Api 类型和对应请求方法
+## API 类型和对应请求方法
 
-TFV5 api 分为两类：secret 和 public。
+TFV5 API 分为两类：secret 和 public。
 
-约定4：TFV5 Api 文档中，secret 请求类型一般为 POST，public 请求类型一般为 GET。
+约定4：TFV5 API 文档中，secret 请求类型一般为 POST，public 请求类型一般为 GET。
 
 对于 secret 请求，请使用 RSA + AES 混合加密，服务器将返回使用你的 AES 密钥加密后的值。对于 public 请求，请明文上传请求体。
 
@@ -106,7 +106,7 @@ os.urandom(32)
 
 ### 对于 public 类型
 
-依照 api 要求，直接明文传输请求体即可。
+依照 API 要求，直接明文传输请求体即可。
 
 ### 对于用户令牌类型（要求请求体包含用户的密码）
 
@@ -162,11 +162,11 @@ os.urandom(32)
    }
    ```
 
-   token 与 `uid`/`password` 同时存在时，服务器优先校验 token。token 无效或过期时返回 `{"error": "token_expired"}`。
+   token 与 `uid`/`password` 同时存在时，服务器优先校验 token。token 无效或过期时返回 `{"error": "token_expired"}`；token 所属会话被登录上限挤掉时返回 `{"error": "session_replaced"}`，被其他设备登出时返回 `{"error": "session_revoked"}`，被管理员强制下线时返回 `{"error": "session_terminated"}`。
 
 3. **会话探活**：`POST /auth/validate`（加密，携带 token）返回 `{"valid": true, "uid": 0, "stat": "root"}`，用于客户端启动时恢复会话。
 
-4. **吊销**：用户修改密码、被封禁或删除时，已签发的全部 JWT 立即失效（`auth_version` 计数），客户端将收到 `{"error": "token_expired"}` 并需要重新登录。单台设备可随时通过 `/auth/tokens/revoke` 单独吊销（见下文"设备管理"）。
+4. **吊销**：用户修改密码、被封禁或删除时，已签发的全部 JWT 立即失效（`auth_version` 计数），客户端将收到 `{"error": "token_expired"}` 并需要重新登录。单台设备可随时通过 `/auth/tokens/revoke` 单独吊销（见下文"设备管理"）；被吊销的设备会收到 `session_revoked`（被其他设备登出）、`session_replaced`（被登录上限挤掉）或 `session_terminated`（被管理员强制下线），便于客户端提示具体原因。
 
 5. **会话数量**：服务器配置 `jwt_max_per_user`（默认 5）限制每用户可同时持有的 token 数量；`jwt_expires_seconds`（默认 604800，即 7 天）控制有效期。两者均可通过 `/auth/server_settings/update` 修改。
 

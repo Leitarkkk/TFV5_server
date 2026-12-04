@@ -38,6 +38,9 @@
 | `AUTH_INVALID_PASSWORD` | Password is incorrect | 401 |
 | `AUTH_NOT_AUTHENTICATED` | Authentication required | 401 |
 | `AUTH_TOKEN_EXPIRED` | Token has expired | 401 |
+| `AUTH_SESSION_REPLACED` | Session was replaced because the active session limit was reached | 401 |
+| `AUTH_SESSION_REVOKED` | Session was signed out from another device | 401 |
+| `AUTH_SESSION_TERMINATED` | Session was terminated by an administrator | 401 |
 | `AUTH_TOKEN_LIMIT_REACHED` | Maximum number of active sessions reached | 403 |
 | `EXTERNAL_TOKEN_INVALID` | External token is invalid | 401 |
 | `EXTERNAL_NOT_LINKED` | External identity is not linked to a local account | 403 |

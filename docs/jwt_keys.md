@@ -3,8 +3,6 @@
 > 面向服务器运维与外部平台接入方。接口细节见 [API 账号文档](api/auth.md)；
 
 
-
-
 | 密钥 | 位置 | 用途 | 对外暴露方式 |
 | --- | --- | --- | --- |
 | 请求信封密钥 | `res/<port>/secret/pri.pem` / `pub.pem` | TFV5 加密信封：客户端用 `pub.pem` 加密 AES key，服务端用 `pri.pem` 解密 | `GET /get_rsa_pub` |

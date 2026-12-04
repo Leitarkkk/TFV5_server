@@ -6,6 +6,9 @@ import time
 
 ERRORS = {
     "token_expired": ("AUTH_TOKEN_EXPIRED", "Token has expired", 401),
+    "session_replaced": ("AUTH_SESSION_REPLACED", "Session was replaced because the active session limit was reached", 401),
+    "session_revoked": ("AUTH_SESSION_REVOKED", "Session was signed out from another device", 401),
+    "session_terminated": ("AUTH_SESSION_TERMINATED", "Session was terminated by an administrator", 401),
     "auth_failed": ("AUTH_FAILED", "Authentication failed", 401),
     "token_limit_reached": ("AUTH_TOKEN_LIMIT_REACHED", "Maximum number of active sessions reached", 403),
     "not_authenticated": ("AUTH_NOT_AUTHENTICATED", "Authentication required", 401),

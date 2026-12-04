@@ -1,4 +1,4 @@
-# TouchFish V5 Api 文档（账号相关部分）
+# TouchFish V5 API 文档（账号相关部分）
 
 **请确保在阅读本文档前阅读了[主文档](main.md)。**
 
@@ -52,7 +52,9 @@
 }
 ```
 
-成功返回与 JWT 登录相同的结构（新的 access token + 新的 refresh token，旧的 refresh token 立即失效）；refresh token 无效/过期/会话已吊销返回 `{"error": "auth_failed"}`。access token 失效后，客户端应优先调用本接口续期，而非重新用密码登录。
+成功返回与 JWT 登录相同的结构（新的 access token + 新的 refresh token，旧的 refresh token 立即失效）；refresh token 无效/过期返回 `{"error": "auth_failed"}`。
+
+会话被主动吊销时返回可区分原因的错误码：被登录设备数上限挤掉为 `{"error": "session_replaced"}`，被其他设备登出为 `{"error": "session_revoked"}`，被管理员强制下线为 `{"error": "session_terminated"}`。access token 失效后，客户端应优先调用本接口续期，而非重新用密码登录。
 
 > **关于旧版 JWT（升级前签发）**：会话模型升级后，旧 token 已不再受 session 管理。服务端会拒绝这类 token（返回 `{"error": "token_expired"}`）
 
@@ -66,7 +68,7 @@
 }
 ```
 
-返回：token 有效时返回 `{"valid": true, "uid": <uid>, "stat": <stat>}`；无认证信息返回 `{"error": "not_authenticated"}`；token 无效/过期/被吊销返回 `{"error": "token_expired"}`。
+返回：token 有效时返回 `{"valid": true, "uid": <uid>, "stat": <stat>}`；无认证信息返回 `{"error": "not_authenticated"}`；token 无效/过期返回 `{"error": "token_expired"}`；会话被登录上限挤掉返回 `{"error": "session_replaced"}`，被其他设备登出返回 `{"error": "session_revoked"}`，被管理员强制下线返回 `{"error": "session_terminated"}`。
 
 - `^ POST /auth/sessions/list` 列出当前用户的活跃会话（设备）列表（session 粒度）
 

@@ -1,4 +1,4 @@
-# TouchFish V5 Api 文档（搜索）
+# TouchFish V5 API 文档（搜索）
 
 **请确保在阅读本文档前阅读了[主文档](main.md)。**
 

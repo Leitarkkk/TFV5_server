@@ -1,4 +1,4 @@
-# TouchFish V5 Api 文档（论坛相关部分）
+# TouchFish V5 API 文档（论坛相关部分）
 
 > 因为我懒得写了，所以我不说明就默认成功时返回时间戳加 True，否则返回时间戳加 False。
 

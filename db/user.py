@@ -413,6 +413,7 @@ class UserDb(Db):
         refresh_hash TEXT NOT NULL UNIQUE,
         session_version INTEGER NOT NULL DEFAULT 0,
         revoked_at REAL,
+        revoked_reason TEXT,
         ip TEXT,
         ua TEXT
     )
@@ -476,16 +477,14 @@ class UserDb(Db):
     def get_session_by_refresh(self, refresh_token):
         refresh_hash = self.hash_refresh_token(refresh_token)
         rows = self.query(
-            "SELECT session_id, uid, created_at, last_seen_at, expires_at, session_version, revoked_at, ip, ua, device_id, location FROM auth_sessions WHERE refresh_hash = ?",
+            "SELECT session_id, uid, created_at, last_seen_at, expires_at, session_version, revoked_at, ip, ua, device_id, location, revoked_reason FROM auth_sessions WHERE refresh_hash = ?",
             (refresh_hash,),
         )
         return rows[0] if rows else None
 
     def resolve_session_identity(self, uid, jti, sid, now=None):
-        """一条查询完成 token 登记 / 会话有效性 / 用户 / auth_version 校验。
-
-        返回 (stat, auth_version) 或 None
-        resolve_session_identity ==  token_exists + session_is_active + uid_query + get_auth_version 四次往返。
+        """
+        一条查询完成 token 登记 / 会话有效性 / 用户 / auth_version 校验
         """
         now = time.time() if now is None else now
         rows = self.query(
@@ -543,11 +542,13 @@ class UserDb(Db):
             print(e)
             return False
 
-    def revoke_session(self, session_id, uid=None, now=None):
+    def revoke_session(self, session_id, uid=None, now=None, reason=None):
+        """吊销单个会话"""
         now = time.time() if now is None else now
         try:
-            query = "UPDATE auth_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL"
-            params = [now, session_id]
+            query = ("UPDATE auth_sessions SET revoked_at = ?, revoked_reason = ? "
+                     "WHERE session_id = ? AND revoked_at IS NULL")
+            params = [now, reason, session_id]
             if uid is not None:
                 query += " AND uid = ?"
                 params.append(uid)
@@ -557,17 +558,45 @@ class UserDb(Db):
             print(e)
             return False
 
-    def revoke_sessions(self, uid, now=None):
+    def revoke_sessions(self, uid, now=None, reason=None):
         now = time.time() if now is None else now
         try:
-            self.execute("UPDATE auth_sessions SET revoked_at = ? WHERE uid = ? AND revoked_at IS NULL", (now, uid))
+            self.execute(
+                "UPDATE auth_sessions SET revoked_at = ?, revoked_reason = ? "
+                "WHERE uid = ? AND revoked_at IS NULL",
+                (now, reason, uid),
+            )
             return True
         except Exception as e:
             print(e)
             return False
 
+    def session_end_reason(self, session_id, uid=None, now=None):
+        """
+        结束会话原因
+        """
+        now = time.time() if now is None else now
+        query = ("SELECT revoked_at, revoked_reason, expires_at "
+                 "FROM auth_sessions WHERE session_id = ?")
+        params = [session_id]
+        if uid is not None:
+            query += " AND uid = ?"
+            params.append(uid)
+        try:
+            rows = self.query(query, tuple(params))
+        except Exception:
+            return None
+        if not rows:
+            return None
+        revoked_at, revoked_reason, expires_at = rows[0]
+        if revoked_at is not None:
+            return revoked_reason or "revoked"
+        if expires_at is not None and expires_at <= now:
+            return "expired"
+        return None
+
     def list_sessions(self, uid, now=None):
-        """列出某用户的全部未撤销、未过期的会话（会话管理粒度）。"""
+        """列出某用户的全部未撤销、未过期的会话（会话管理"""
         now = time.time() if now is None else now
         return self.query(
             """SELECT s.session_id, s.created_at, s.last_seen_at, s.expires_at, s.session_version, s.ip, s.ua, 
@@ -580,7 +609,7 @@ class UserDb(Db):
         )
 
     def count_active_sessions(self, uid, now=None):
-        """统计某用户未撤销、未过期的会话数（会话配额）。"""
+        """统计某用户未撤销、未过期的会话数（会话配额）"""
         now = time.time() if now is None else now
         ret = self.query(
             "SELECT COUNT(*) FROM auth_sessions WHERE uid = ? AND revoked_at IS NULL AND expires_at > ?",
@@ -591,7 +620,7 @@ class UserDb(Db):
         return ret[0][0]
 
     def get_oldest_session(self, uid, now=None):
-        """获取某用户最老的未撤销、未过期会话的 session_id。"""
+        """获取某用户最老的未撤销、未过期会话的 session_id"""
         now = time.time() if now is None else now
         ret = self.query(
             "SELECT session_id FROM auth_sessions WHERE uid = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at ASC LIMIT 1",
@@ -600,7 +629,7 @@ class UserDb(Db):
         return ret[0][0] if ret else None
 
     def touch_session(self, session_id, now=None):
-        """更新会话最近活跃时间（可选）。"""
+        """更新会话最近活跃时间（可选）"""
         now = time.time() if now is None else now
         try:
             self.execute(
@@ -613,7 +642,7 @@ class UserDb(Db):
             return False
 
     def session_owner(self, session_id):
-        """获取会话所属 uid 和 device_id（用于权限校验）。"""
+        """获取会话所属 uid 和 device_id（用于权限校验）"""
         rows = self.query(
             "SELECT uid, device_id FROM auth_sessions WHERE session_id = ?",
             (session_id,),
@@ -621,7 +650,7 @@ class UserDb(Db):
         return rows[0] if rows else None
 
     def upsert_device(self, uid, device_id, device_name, platform, now):
-        """创建或更新设备记录（保留已有 label）。"""
+        """创建或更新设备记录（保留已有 label）"""
         try:
             self.execute(
                 """INSERT INTO auth_devices (uid, device_id, device_name, platform, created_at, last_seen_at)
@@ -638,7 +667,7 @@ class UserDb(Db):
             return False
 
     def get_device(self, uid, device_id):
-        """获取设备详情。"""
+        """获取设备详情"""
         rows = self.query(
             "SELECT device_id, device_name, platform, label, created_at, last_seen_at FROM auth_devices WHERE uid = ? AND device_id = ?",
             (uid, device_id),
@@ -657,7 +686,7 @@ class UserDb(Db):
         )
 
     def rename_device(self, uid, device_id, label):
-        """更新设备的用户自定义标签（保留 device_name）。"""
+        """更新设备的用户自定义标签（保留 device_name）"""
         try:
             self.execute(
                 "UPDATE auth_devices SET label = ? WHERE uid = ? AND device_id = ?",
@@ -669,16 +698,17 @@ class UserDb(Db):
             return False
     
     def update_device_label(self, uid, device_id, label):
-        """更新设备的用户自定义标签（别名方法）。"""
+        """更新设备的用户自定义标签（别名方法）"""
         return self.rename_device(uid, device_id, label)
 
-    def revoke_device_sessions(self, uid, device_id, now=None):
-        """撤销某设备的全部会话。"""
+    def revoke_device_sessions(self, uid, device_id, now=None, reason=None):
+        """撤销某设备的全部会话"""
         now = time.time() if now is None else now
         try:
             self.execute(
-                "UPDATE auth_sessions SET revoked_at = ? WHERE uid = ? AND device_id = ? AND revoked_at IS NULL",
-                (now, uid, device_id),
+                "UPDATE auth_sessions SET revoked_at = ?, revoked_reason = ? "
+                "WHERE uid = ? AND device_id = ? AND revoked_at IS NULL",
+                (now, reason, uid, device_id),
             )
             return True
         except Exception as e:
@@ -686,7 +716,7 @@ class UserDb(Db):
             return False
 
     def touch_device(self, uid, device_id, now=None):
-        """更新设备最近活跃时间。"""
+        """更新设备最近活跃时间"""
         now = time.time() if now is None else now
         try:
             self.execute(
@@ -699,12 +729,12 @@ class UserDb(Db):
             return False
 
     def get_identity_uid(self, iss, sub):
-        """按外部身份 (iss, sub) 查询绑定的本地 uid。"""
+        """按外部身份 (iss, sub) 查询绑定的本地 uid"""
         rows = self.query("SELECT uid FROM user_identities WHERE iss = ? AND sub = ?", (iss, sub))
         return rows[0][0] if rows else None
 
     def bind_identity(self, iss, sub, uid):
-        """绑定外部身份到本地账号。冲突（身份已被占用或 uid+iss 已有绑定）返回 False。"""
+        """绑定外部身份到本地账号，冲突返回 False"""
         try:
             self.execute(
                 "INSERT INTO user_identities (iss, sub, uid, created_at) VALUES (?, ?, ?, ?)",
@@ -716,14 +746,14 @@ class UserDb(Db):
             return False
 
     def list_identities(self, uid):
-        """列出某用户已绑定的外部身份。"""
+        """列出某用户已绑定的外部身份"""
         return self.query(
             "SELECT iss, sub, created_at FROM user_identities WHERE uid = ? ORDER BY created_at",
             (uid,),
         )
 
     def unbind_identity(self, uid, iss):
-        """解绑某用户在某 issuer 下的外部身份。"""
+        """解绑某用户在某 issuer 下的外部身份"""
         existed = self.query("SELECT 1 FROM user_identities WHERE uid = ? AND iss = ?", (uid, iss))
         if not existed:
             return False
@@ -735,12 +765,16 @@ class UserDb(Db):
             return False
 
     def _migrate_session_columns(self):
-        """为旧数据库的 auth_sessions 表补充 device_id 和 location 列"""
+        """为旧数据库的 auth_sessions 表补充 device_id / location / revoked_reason 列"""
         try:
             columns = [row[1] for row in self.query("PRAGMA table_info(auth_sessions)")]
         except Exception:
             return
-        for column, definition in (("device_id", "TEXT"), ("location", "TEXT")):
+        for column, definition in (
+            ("device_id", "TEXT"),
+            ("location", "TEXT"),
+            ("revoked_reason", "TEXT"),
+        ):
             if column not in columns:
                 try:
                     self.execute("ALTER TABLE auth_sessions ADD COLUMN {} {}".format(column, definition))
@@ -773,7 +807,7 @@ class UserDb(Db):
             return False
 
     def list_tokens(self, uid):
-        """列出某用户的全部未过期 token。"""
+        """列出某用户的全部未过期 token"""
         return self.query(
             "SELECT jti, issued_at, expires_at, ip, ua FROM tokens WHERE uid = ? ORDER BY issued_at DESC",
             (uid,),
@@ -805,7 +839,7 @@ class UserDb(Db):
         return ret[0][0]
 
     def prune_expired_tokens(self, now=None):
-        """清理已过期的 token 登记。"""
+        """清理已过期的 token 登记"""
         now = time.time() if now is None else now
         try:
             self.execute("DELETE FROM tokens WHERE expires_at < ?", (now,))
@@ -815,7 +849,7 @@ class UserDb(Db):
             return False
 
     def delete_tokens(self, uid):
-        """删除某用户的全部 token 登记（用户删除时清理）。"""
+        """删除某用户的全部 token 登记（用户删除时清理"""
         try:
             self.execute("DELETE FROM tokens WHERE uid = ?", (uid,))
             return True
@@ -839,7 +873,7 @@ class UserDb(Db):
         return int(ret[0][0])
 
     def bump_auth_version(self, uid):
-        """使该用户已签发的全部 JWT 失效，并释放其 token 登记（避免占用配额）。"""
+        """使该用户已签发的全部 JWT 失效并释放 token 登记"""
         def operation():
             with self.lock:
                 self._invalidate_auth_locked(uid)
@@ -858,7 +892,8 @@ class UserDb(Db):
         )
         self.cursor.execute("DELETE FROM tokens WHERE uid = ?", (uid,))
         self.cursor.execute(
-            "UPDATE auth_sessions SET revoked_at = ? WHERE uid = ? AND revoked_at IS NULL",
+            "UPDATE auth_sessions SET revoked_at = ?, revoked_reason = 'account' "
+            "WHERE uid = ? AND revoked_at IS NULL",
             (time.time(), uid),
         )
     
@@ -914,7 +949,7 @@ class UserDb(Db):
         return bool(relationship and relationship[0][2] == 'friend')
 
     def list_friend_uids(self, uid):
-        """返回该用户所有好友的 uid 列表（relationship='friend' 的对端）。"""
+        """返回该用户所有好友的 uid 列表（relationship='friend' 的对端）"""
         rows = self.query(
             "SELECT user1, user2 FROM friendship "
             "WHERE relationship = 'friend' AND (user1 = ? OR user2 = ?)",
@@ -928,7 +963,7 @@ class UserDb(Db):
         return result
     
     def list_blocked_by(self, uid):
-        """返回该用户拉黑的对端 uid 列表（不含拉黑他的：那部分只有对方能解除）。"""
+        """返回该用户拉黑的对端 uid 列表（不含拉黑他的：那部分只有对方能解除）"""
         rows = self.query(
             "SELECT CASE WHEN user1 = ? THEN user2 ELSE user1 END "
             "FROM friendship "

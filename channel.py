@@ -26,6 +26,19 @@ async def to_thread(func, *args, **kwargs):
     return await loop.run_in_executor(None, func_call)
 
 
+class _WsAuthRejected(ValueError):
+    """WS 鉴权被拒。
+
+    reason 与 HTTP 侧的错误码对齐（session_replaced / session_revoked /
+    session_terminated，或空串表示无法判定），客户端据此提示具体原因，
+    而不是一律当成"登录过期"再静默重登。
+    """
+
+    def __init__(self, reason=""):
+        super().__init__("WS authentication failed")
+        self.reason = reason
+
+
 class _InvalidHandshakeFilter(logging.Filter):
     def filter(self, record):
         exception = record.exc_info[1] if record.exc_info else None
@@ -434,6 +447,37 @@ class InstantConnect():
                 return None
             return (uid, payload.get("jti"), payload.get("sid"), int(auth_version), payload.get("exp"))
         return self._auth_work(_check)
+
+    async def _ws_rejection_reason(self, token: str):
+        """WS 鉴权失败时，尽量给出与 HTTP 侧一致的吊销原因码。
+
+        只在失败路径调用；token 本身过期/验签失败时无法判定，返回空串。
+        """
+        def _check():
+            payload = jwt_tool.verify_local_token(
+                self.jwt_secret, token, self.jwt_key_store
+            )
+            if payload is None:
+                return ""
+            try:
+                uid = int(payload.get("sub"))
+            except (TypeError, ValueError):
+                return ""
+            sid = payload.get("sid")
+            if not sid:
+                return ""
+            ended = self.user_cursor.session_end_reason(sid, uid)
+            if ended == "session_limit":
+                return "session_replaced"
+            if ended == "device_management":
+                return "session_revoked"
+            if ended == "admin_revoke":
+                return "session_terminated"
+            return ""
+        try:
+            return await self._auth_work(_check) or ""
+        except Exception:
+            return ""
 
     def _check_ws_rate(self, uid: int, max_per_second: int = 10, bucket: str = "msg") -> bool:
         buckets = (self._ws_typing_timestamps if bucket == "typing"
@@ -1088,7 +1132,13 @@ class InstantConnect():
             else:
                 identity = None
             if identity is None:
-                raise ValueError("WS authentication failed")
+                reason = ""
+                if token:
+                    try:
+                        reason = await self._ws_rejection_reason(token)
+                    except Exception:
+                        reason = ""
+                raise _WsAuthRejected(reason)
             uid, jti, sid, _auth_version, expires_at = identity
             if expires_at is not None:
                 expires_at = int(expires_at)
@@ -1173,6 +1223,18 @@ class InstantConnect():
                 return
             send_task = asyncio.create_task(self.sender(websocket, queue))
 
+        except _WsAuthRejected as rejected:
+            # 把吊销原因发给客户端再关闭，避免它只能看到"鉴权失败"而回退到
+            # 密码静默重登（会把刚被踢掉的设备又塞回会话配额）。
+            try:
+                payload = {"type": "AUTH.FAILED"}
+                if rejected.reason:
+                    payload["error"] = rejected.reason
+                await websocket.send(self.encrypt_response(payload, websocket))
+            except Exception:
+                pass
+            print("[ERR] WS 鉴权被拒: {}".format(rejected.reason or "unknown"))
+            return
         except asyncio.CancelledError:
             self._cleanup_client(websocket)
             raise
