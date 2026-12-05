@@ -5537,20 +5537,6 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         return metadata
 
     def send_blob(kind, hashes, target_path, download_name, as_attachment, mimetype):
-        upstream = None
-        if oss_store.is_oss_enabled(port_api):
-            if oss_store.get_download_mode(port_api) == "redirect":
-                # 不要传 content_type，响应类型由上传时写入的对象元数据决定
-                url = oss_store.presigned_download_url(port_api, kind, hashes, download_name)
-                if url:
-                    return redirect(url, code=307)
-            upstream = oss_proxy.stream_file(
-                flask_request, port_api, kind, hashes, download_name=download_name,
-                mimetype=mimetype, as_attachment=as_attachment, max_age=FILE_CACHE_MAX_AGE,
-            )
-            if upstream.status_code not in (404, 502):
-                return upstream
-
         try:
             return send_file(
                 os.path.abspath(target_path),
@@ -5561,7 +5547,18 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             )
         except FileNotFoundError:
             pass
-        return upstream if upstream is not None else ("", 404)
+
+        if not oss_store.is_oss_enabled(port_api):
+            return ("", 404)
+        if oss_store.get_download_mode(port_api) == "redirect":
+            # 不要传 content_type，响应类型由上传时写入的对象元数据决定
+            url = oss_store.presigned_download_url(port_api, kind, hashes, download_name)
+            if url:
+                return redirect(url, code=307)
+        return oss_proxy.stream_file(
+            flask_request, port_api, kind, hashes, download_name=download_name,
+            mimetype=mimetype, as_attachment=as_attachment, max_age=FILE_CACHE_MAX_AGE,
+        )
 
     @app.route("/file/get_file/<hashes>")
     def get_file(hashes : str):

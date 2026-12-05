@@ -25,9 +25,28 @@ def _range_matches(request, metadata):
             and not request.headers["If-Range"].lstrip().startswith("W/"))
 
 
-def _chunks(result):
+def _verify_crc(result):
+    client_crc = getattr(result, "client_crc", None)
+    server_crc = getattr(result, "server_crc", None)
+    if client_crc is not None and server_crc is not None and client_crc != server_crc:
+        raise ValueError(f"OSS CRC mismatch: client={client_crc} server={server_crc}")
+
+
+def _chunks(result, *, verify_crc=False):
+    if not verify_crc:
+        while chunk := result.read(_CHUNK_SIZE):
+            yield chunk
+        return
+    # Hold back the final chunk until EOF CRC validation passes so a corrupt
+    # stream aborts incomplete rather than silently completing a 200 response.
+    pending = None
     while chunk := result.read(_CHUNK_SIZE):
-        yield chunk
+        if pending is not None:
+            yield pending
+        pending = chunk
+    _verify_crc(result)
+    if pending is not None:
+        yield pending
 
 
 def stream_file(request, port_api, kind, hashes, *, download_name, mimetype,
@@ -64,7 +83,7 @@ def stream_file(request, port_api, kind, hashes, *, download_name, mimetype,
             result = oss_store.open_download(port_api, kind, hashes, byte_range=byte_range, headers=headers)
         disposition = oss_store.content_disposition_value(download_name, as_attachment=as_attachment)
         response = Response(
-            () if head_only else _chunks(result), status=result.status,
+            () if head_only else _chunks(result, verify_crc=byte_range is None), status=result.status,
             mimetype=mimetype or mimetypes.guess_type(download_name)[0] or "application/octet-stream",
         )
         if result.content_length is not None:

@@ -178,15 +178,17 @@ def _get_bucket(port_api: int, cfg: dict = None):
 def _get_sign_bucket(port_api: int, cfg: dict = None):
     """仅用于生成预签名 URL：公网 endpoint。
 
-    OSS V1 签名只覆盖 path 与子资源、与 host 无关，所以用公网 endpoint 签出来的
-    地址可以直接给外部客户端使用，不需要额外改写 host。
+    支持 V1（Auth）与按 ``oss2_region`` 启用的 V4（AuthV4）签名。
     """
     if cfg is None:
         cfg = _read_config(port_api)
-    auth = oss2.Auth(cfg["oss2_authid"], cfg["oss2_authkey"])
-    return oss2.Bucket(
-        auth, public_endpoint(cfg) or cfg["oss2_endpoint"], cfg["oss2_bucket"]
-    )
+    access_id, secret = cfg["oss2_authid"], cfg["oss2_authkey"]
+    endpoint = public_endpoint(cfg) or cfg["oss2_endpoint"]
+    bucket_name = cfg["oss2_bucket"]
+    region = cfg.get("oss2_region") or ""
+    if region:
+        return oss2.Bucket(oss2.AuthV4(access_id, secret), endpoint, bucket_name, region=region)
+    return oss2.Bucket(oss2.Auth(access_id, secret), endpoint, bucket_name)
 
 
 def object_key(kind: str, hashes: str) -> str:

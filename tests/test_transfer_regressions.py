@@ -192,14 +192,14 @@ def test_oss_proxy_streams_without_local_temp_and_keeps_local_fallback(store, mo
         response.close()
     assert stream.closed
 
-    # An upload can succeed with only a local copy while OSS is unavailable.
+    # A verified local copy must be served even in redirect mode without hitting OSS.
     local = Path(file.file_path(PORT, hashes))
     local.write_bytes(payload)
     monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "redirect")
-    monkeypatch.setattr(oss_store, "presigned_download_url", lambda *_, **__: "")
+    monkeypatch.setattr(oss_store, "presigned_download_url", lambda *_, **__: "https://oss.example.com/signed")
 
     def unavailable(*args, **kwargs):
-        raise OSError("fixture OSS unavailable")
+        raise AssertionError("local copy should avoid calling OSS")
 
     monkeypatch.setattr(oss_store, "open_download", unavailable)
     response = app.test_client().get(f"/file/get_file/{hashes}", buffered=True)
@@ -360,6 +360,98 @@ def test_oss_bucket_reuses_pool_and_respects_crc_config(monkeypatch, capsys):
     fast = oss_store._get_bucket(PORT, cfg)
     assert fast.kwargs["enable_crc"] is True
     assert capsys.readouterr().out == ""
+
+
+def test_oss_proxy_validates_crc_before_yielding_final_chunk(store, monkeypatch):
+    chunks = [b"chunk-one-", b"chunk-two"]
+    payload = b"".join(chunks)
+    hashes = file.sha256(payload)
+    store.register_upload(12, hashes, "crc.bin", 1.0, len(payload))
+
+    class ChunkStream:
+        def __init__(self, parts, client_crc, server_crc):
+            self.parts = list(parts)
+            self.client_crc = client_crc
+            self.server_crc = server_crc
+            self.closed = False
+
+        def read(self, _size):
+            return self.parts.pop(0) if self.parts else b""
+
+        def close(self):
+            self.closed = True
+
+    state = {"client_crc": 111, "server_crc": 222, "stream": None}
+
+    def open_download(port, kind, requested_hash, *, metadata_only=False, byte_range=None, headers=None):
+        if metadata_only:
+            return SimpleNamespace(status=200, headers={}, content_length=len(payload))
+        parts = [chunks[0][:4]] if byte_range is not None else chunks
+        length = len(parts[0]) if byte_range is not None else len(payload)
+        stream = ChunkStream(parts, state["client_crc"], state["server_crc"])
+        state["stream"] = stream
+        return SimpleNamespace(
+            status=206 if byte_range is not None else 200,
+            headers={"Content-Range": f"bytes 0-3/{len(payload)}"} if byte_range is not None else {},
+            content_length=length,
+            read=stream.read,
+            close=stream.close,
+            client_crc=stream.client_crc,
+            server_crc=stream.server_crc,
+        )
+
+    monkeypatch.setattr(oss_store, "is_oss_enabled", lambda *_: True)
+    monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "proxy")
+    monkeypatch.setattr(oss_store, "open_download", open_download)
+    app = web.main(
+        PORT, 7002, None, None, None, None, None, store,
+        None, None, SimpleNamespace(), None, jwt_secret=b"test", jwt_key_store=object(),
+    )
+    client = app.test_client()
+
+    # Full download with CRC mismatch must abort before yielding final chunk.
+    resp = client.get(f"/file/get_file/{hashes}", buffered=False)
+    received = []
+    with pytest.raises(ValueError, match="OSS CRC mismatch"):
+        for part in resp.response:
+            received.append(part)
+    resp.close()
+    assert received == [chunks[0]]
+    assert state["stream"].closed
+
+    # Full download with matching CRC yields all chunks cleanly.
+    state["client_crc"] = state["server_crc"] = 12345
+    ok_resp = client.get(f"/file/get_file/{hashes}", buffered=True)
+    assert ok_resp.status_code == 200
+    assert ok_resp.data == payload
+
+    # Partial Range download ignores full-object server_crc mismatch.
+    state["client_crc"], state["server_crc"] = 111, 222
+    range_resp = client.get(f"/file/get_file/{hashes}", headers={"Range": "bytes=0-3"})
+    assert range_resp.status_code == 206
+    assert range_resp.data == chunks[0][:4]
+
+
+def test_oss_presigned_url_uses_v4_when_region_configured():
+    cfg_v4 = {
+        "storage_backend": "oss2",
+        "oss2_authid": "test-ak",
+        "oss2_authkey": "test-sk",
+        "oss2_endpoint": "https://oss-cn-shanghai-internal.aliyuncs.com",
+        "oss2_bucket": "demo-bucket",
+        "oss2_region": "cn-shanghai",
+    }
+    url_v4 = oss_store.presigned_download_url(PORT, "file", "abc", "demo.txt", cfg=cfg_v4)
+    assert "oss-cn-shanghai.aliyuncs.com" in url_v4
+    assert "-internal" not in url_v4
+    assert "x-oss-signature-version=OSS4-HMAC-SHA256" in url_v4
+
+    cfg_v1 = dict(cfg_v4)
+    cfg_v1.pop("oss2_region")
+    url_v1 = oss_store.presigned_download_url(PORT, "file", "abc", "demo.txt", cfg=cfg_v1)
+    assert "oss-cn-shanghai.aliyuncs.com" in url_v1
+    assert "Signature=" in url_v1
+    assert "OSS4-HMAC-SHA256" not in url_v1
 
 
 def test_default_avatar_rejects_invalid_image_and_preserves_asset(tmp_path, monkeypatch):
