@@ -161,20 +161,23 @@ def test_reference_reconciliation_retires_only_old_missing_messages(store):
     assert not store.query("SELECT hash FROM file_gc")
 
 
-def test_oss_proxy_removes_local_copy_when_response_closes(store, monkeypatch, tmp_path):
+def test_oss_proxy_streams_without_local_temp_and_keeps_local_fallback(store, monkeypatch):
     payload = b"proxied file"
     hashes = file.sha256(payload)
     store.register_upload(12, hashes, "report.txt", 1.0, len(payload))
-    target = tmp_path / "oss-test.file"
+    stream = BytesIO(payload)
 
-    def download(_port, _kind, _hashes, path):
-        Path(path).write_bytes(payload)
-        return True
+    def open_download(port, kind, requested_hash, *, metadata_only=False, byte_range=None, headers=None):
+        assert (port, kind, requested_hash) == (PORT, "file", hashes)
+        assert not metadata_only
+        assert byte_range is None
+        assert headers["Accept-Encoding"] == "identity"
+        return SimpleNamespace(status=200, headers={}, content_length=len(payload),
+                               read=stream.read, close=stream.close)
 
     monkeypatch.setattr(oss_store, "is_oss_enabled", lambda *_: True)
     monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "proxy")
-    monkeypatch.setattr(oss_store, "temp_download_path", lambda *_: str(target))
-    monkeypatch.setattr(oss_store, "download_from_oss", download)
+    monkeypatch.setattr(oss_store, "open_download", open_download)
     app = web.main(
         PORT, 7002, None, None, None, None, None, store,
         None, None, SimpleNamespace(), None, jwt_secret=b"test", jwt_key_store=object(),
@@ -182,20 +185,123 @@ def test_oss_proxy_removes_local_copy_when_response_closes(store, monkeypatch, t
     response = app.test_client().get(f"/file/get_file/{hashes}", buffered=False)
     try:
         assert response.status_code == 200
+        assert response.headers.get("X-Accel-Buffering") == "no"
         assert response.data == payload
-        assert target.exists()
+        assert not stream.closed
     finally:
         response.close()
-    assert not target.exists()
+    assert stream.closed
 
     # An upload can succeed with only a local copy while OSS is unavailable.
     local = Path(file.file_path(PORT, hashes))
     local.write_bytes(payload)
     monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "redirect")
+    monkeypatch.setattr(oss_store, "presigned_download_url", lambda *_, **__: "")
+
+    def unavailable(*args, **kwargs):
+        raise OSError("fixture OSS unavailable")
+
+    monkeypatch.setattr(oss_store, "open_download", unavailable)
     response = app.test_client().get(f"/file/get_file/{hashes}", buffered=True)
     assert response.status_code == 200
     assert response.data == payload
     assert local.exists()
+
+
+def test_oss_proxy_supports_range_head_and_invalid_range(store, monkeypatch):
+    payload = b"0123456789abcdef"
+    hashes = file.sha256(payload)
+    store.register_upload(12, hashes, "video.mp4", 1.0, len(payload))
+    calls = []
+
+    def open_download(port, kind, requested_hash, *, metadata_only=False, byte_range=None, headers=None):
+        calls.append((metadata_only, byte_range))
+        if metadata_only:
+            return SimpleNamespace(
+                status=200,
+                headers={"ETag": '"etag1"', "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT"},
+                content_length=len(payload),
+            )
+        start, end = byte_range
+        chunk = payload[start:end + 1]
+        stream = BytesIO(chunk)
+        return SimpleNamespace(
+            status=206,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}", "ETag": '"etag1"'},
+            content_length=len(chunk),
+            read=stream.read,
+            close=stream.close,
+        )
+
+    monkeypatch.setattr(oss_store, "is_oss_enabled", lambda *_: True)
+    monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "proxy")
+    monkeypatch.setattr(oss_store, "open_download", open_download)
+    app = web.main(
+        PORT, 7002, None, None, None, None, None, store,
+        None, None, SimpleNamespace(), None, jwt_secret=b"test", jwt_key_store=object(),
+    )
+    client = app.test_client()
+
+    head_resp = client.head(f"/file/get_file/{hashes}")
+    assert head_resp.status_code == 200
+    assert head_resp.headers.get("X-Accel-Buffering") == "no"
+    assert head_resp.headers.get("Accept-Ranges") == "bytes"
+    assert head_resp.content_length == len(payload)
+
+    range_resp = client.get(f"/file/get_file/{hashes}", headers={"Range": "bytes=4-9"})
+    assert range_resp.status_code == 206
+    assert range_resp.headers.get("Content-Range") == f"bytes 4-9/{len(payload)}"
+    assert range_resp.headers.get("X-Accel-Buffering") == "no"
+    assert range_resp.data == b"456789"
+
+    bad_range = client.get(f"/file/get_file/{hashes}", headers={"Range": "bytes=999-1000"})
+    assert bad_range.status_code == 416
+    assert bad_range.headers.get("Content-Range") == f"bytes */{len(payload)}"
+    assert calls == [(True, None), (True, None), (False, (4, 9)), (True, None)]
+
+
+def test_oss_bucket_reuses_pool_and_disables_slow_crc(monkeypatch):
+    created = []
+
+    class FakeSession:
+        def __init__(self, pool_size=None):
+            self.pool_size = pool_size
+
+    class FakeBucket:
+        def __init__(self, auth, endpoint, bucket_name, **kwargs):
+            self.auth = auth
+            self.endpoint = endpoint
+            self.bucket_name = bucket_name
+            self.kwargs = kwargs
+            created.append(self)
+
+    monkeypatch.setattr(oss_store, "_bucket_cache", {})
+    monkeypatch.setattr(oss_store, "_has_fast_crc", lambda: False)
+    monkeypatch.setattr(oss_store.oss2, "Session", FakeSession)
+    monkeypatch.setattr(oss_store.oss2, "Bucket", FakeBucket)
+
+    cfg = {
+        "storage_backend": "oss2",
+        "oss2_authid": "ak",
+        "oss2_authkey": "sk",
+        "oss2_endpoint": "https://oss-cn-shanghai-internal.aliyuncs.com",
+        "oss2_bucket": "demo-bucket",
+    }
+    first = oss_store._get_bucket(PORT, cfg)
+    second = oss_store._get_bucket(PORT, cfg)
+    assert first is second
+    assert len(created) == 1
+    assert first.kwargs["enable_crc"] is False
+    assert first.kwargs["session"].pool_size == oss_store._OSS_SESSION_POOL_SIZE
+
+    monkeypatch.setattr(oss_store, "_has_fast_crc", lambda: True)
+    third = oss_store._get_bucket(PORT, cfg)
+    assert third is not first
+    assert third.kwargs["enable_crc"] is True
+
+    fourth = oss_store._get_bucket(PORT, dict(cfg, oss2_enable_crc=False))
+    assert fourth is not third
+    assert fourth.kwargs["enable_crc"] is False
 
 
 def test_default_avatar_rejects_invalid_image_and_preserves_asset(tmp_path, monkeypatch):
