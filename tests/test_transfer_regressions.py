@@ -222,6 +222,15 @@ def test_oss_proxy_supports_range_head_and_invalid_range(store, monkeypatch):
                 headers={"ETag": '"etag1"', "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT"},
                 content_length=len(payload),
             )
+        if byte_range is None:
+            stream = BytesIO(payload)
+            return SimpleNamespace(
+                status=200,
+                headers={"ETag": '"etag1"'},
+                content_length=len(payload),
+                read=stream.read,
+                close=stream.close,
+            )
         start, end = byte_range
         chunk = payload[start:end + 1]
         stream = BytesIO(chunk)
@@ -254,13 +263,54 @@ def test_oss_proxy_supports_range_head_and_invalid_range(store, monkeypatch):
     assert range_resp.headers.get("X-Accel-Buffering") == "no"
     assert range_resp.data == b"456789"
 
+    # Multi-range, non-bytes unit, and malformed Range must be ignored (200 full body), not 416.
+    for header_val in ("bytes=0-1, 4-5", "items=0-5", "invalid"):
+        full_resp = client.get(f"/file/get_file/{hashes}", headers={"Range": header_val})
+        assert full_resp.status_code == 200
+        assert full_resp.data == payload
+
     bad_range = client.get(f"/file/get_file/{hashes}", headers={"Range": "bytes=999-1000"})
     assert bad_range.status_code == 416
     assert bad_range.headers.get("Content-Range") == f"bytes */{len(payload)}"
-    assert calls == [(True, None), (True, None), (False, (4, 9)), (True, None)]
+    assert calls == [
+        (True, None),
+        (True, None), (False, (4, 9)),
+        (False, None), (False, None), (False, None),
+        (True, None),
+    ]
 
 
-def test_oss_bucket_reuses_pool_and_disables_slow_crc(monkeypatch):
+def test_oss_proxy_preserves_cache_control_on_304(store, monkeypatch):
+    payload = b"cached-blob"
+    hashes = file.sha256(payload)
+    store.register_upload(12, hashes, "doc.txt", 1.0, len(payload))
+
+    class NotModifiedError(Exception):
+        status = 304
+        headers = {"ETag": '"etag-304"', "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT"}
+
+    def open_download(*args, **kwargs):
+        raise NotModifiedError()
+
+    monkeypatch.setattr(oss_store, "is_oss_enabled", lambda *_: True)
+    monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "proxy")
+    monkeypatch.setattr(oss_store, "open_download", open_download)
+    app = web.main(
+        PORT, 7002, None, None, None, None, None, store,
+        None, None, SimpleNamespace(), None, jwt_secret=b"test", jwt_key_store=object(),
+    )
+    resp = app.test_client().get(
+        f"/file/get_file/{hashes}",
+        headers={"If-None-Match": '"etag-304"'},
+    )
+    assert resp.status_code == 304
+    assert resp.headers.get("ETag") == '"etag-304"'
+    cache_control = resp.headers.get("Cache-Control", "")
+    assert "public" in cache_control
+    assert "max-age=" in cache_control
+
+
+def test_oss_bucket_reuses_pool_and_respects_crc_config(monkeypatch, capsys):
     created = []
 
     class FakeSession:
@@ -276,6 +326,7 @@ def test_oss_bucket_reuses_pool_and_disables_slow_crc(monkeypatch):
             created.append(self)
 
     monkeypatch.setattr(oss_store, "_bucket_cache", {})
+    monkeypatch.setattr(oss_store, "_slow_crc_warned", False)
     monkeypatch.setattr(oss_store, "_has_fast_crc", lambda: False)
     monkeypatch.setattr(oss_store.oss2, "Session", FakeSession)
     monkeypatch.setattr(oss_store.oss2, "Bucket", FakeBucket)
@@ -291,17 +342,24 @@ def test_oss_bucket_reuses_pool_and_disables_slow_crc(monkeypatch):
     second = oss_store._get_bucket(PORT, cfg)
     assert first is second
     assert len(created) == 1
-    assert first.kwargs["enable_crc"] is False
+    assert first.kwargs["enable_crc"] is True
     assert first.kwargs["session"].pool_size == oss_store._OSS_SESSION_POOL_SIZE
+    out1 = capsys.readouterr().out
+    assert "crcmod" in out1
 
+    # Explicit oss2_enable_crc=False creates a separate bucket and does not re-warn.
+    disabled = oss_store._get_bucket(PORT, dict(cfg, oss2_enable_crc=False))
+    assert disabled is not first
+    assert disabled.kwargs["enable_crc"] is False
+    assert capsys.readouterr().out == ""
+
+    # With fast crcmod C extension available, no slow-CRC warning is emitted.
+    monkeypatch.setattr(oss_store, "_bucket_cache", {})
+    monkeypatch.setattr(oss_store, "_slow_crc_warned", False)
     monkeypatch.setattr(oss_store, "_has_fast_crc", lambda: True)
-    third = oss_store._get_bucket(PORT, cfg)
-    assert third is not first
-    assert third.kwargs["enable_crc"] is True
-
-    fourth = oss_store._get_bucket(PORT, dict(cfg, oss2_enable_crc=False))
-    assert fourth is not third
-    assert fourth.kwargs["enable_crc"] is False
+    fast = oss_store._get_bucket(PORT, cfg)
+    assert fast.kwargs["enable_crc"] is True
+    assert capsys.readouterr().out == ""
 
 
 def test_default_avatar_rejects_invalid_image_and_preserves_asset(tmp_path, monkeypatch):

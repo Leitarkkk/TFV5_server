@@ -34,6 +34,7 @@ _config_lock = threading.Lock()
 
 _bucket_cache = {}
 _bucket_lock = threading.Lock()
+_slow_crc_warned = False
 _OSS_SESSION_POOL_SIZE = 32
 
 _download_locks = [threading.Lock() for _ in range(64)]
@@ -49,10 +50,11 @@ def _has_fast_crc() -> bool:
 
 
 def _resolve_enable_crc(cfg: dict) -> bool:
+    """默认保留 OSS2 CRC64 校验；可通过 config.json 中的 oss2_enable_crc 显式开关。"""
     explicit = cfg.get("oss2_enable_crc")
     if explicit is not None:
         return bool(explicit)
-    return _has_fast_crc()
+    return True
 
 
 def _read_config(port_api: int) -> dict:
@@ -142,6 +144,14 @@ def _get_bucket(port_api: int, cfg: dict = None):
         cached = _bucket_cache.get(cache_key)
         if cached is not None:
             return cached
+        global _slow_crc_warned
+        if enable_crc and not _has_fast_crc() and not _slow_crc_warned:
+            _slow_crc_warned = True
+            print(
+                "[WARN] 检测到 crcmod 缺少 C 扩展 (_crcfunext)，OSS2 CRC64 将退化为纯 Python 实现"
+                "（吞吐约 3-4 MB/s 且会占用 GIL）；建议安装带 C 扩展的 crcmod，"
+                "或按需在 config.json 中显式设置 oss2_enable_crc=false（将关闭端到端 CRC64 校验）。"
+            )
         session_cls = getattr(oss2, "Session", None)
         session = session_cls(pool_size=_OSS_SESSION_POOL_SIZE) if session_cls else None
         if region:

@@ -40,7 +40,13 @@ def stream_file(request, port_api, kind, hashes, *, download_name, mimetype,
     try:
         byte_range = None
         head_only = request.method == "HEAD"
-        if head_only or "Range" in request.headers:
+        selected_range = request.range if (not head_only and "Range" in request.headers) else None
+        single_byte_range = (
+            selected_range is not None
+            and selected_range.units == "bytes"
+            and len(selected_range.ranges) == 1
+        )
+        if head_only or single_byte_range:
             metadata = oss_store.open_download(port_api, kind, hashes, metadata_only=True, headers=headers)
             if head_only:
                 result = metadata
@@ -48,8 +54,7 @@ def stream_file(request, port_api, kind, hashes, *, download_name, mimetype,
                 size = metadata.content_length
                 if size is None:
                     return Response(status=502)
-                selected = request.range
-                interval = selected.range_for_length(size) if selected is not None else None
+                interval = selected_range.range_for_length(size)
                 if interval is None:
                     return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
                 start, stop = interval
@@ -83,6 +88,10 @@ def stream_file(request, port_api, kind, hashes, *, download_name, mimetype,
             remote_headers = getattr(error, "headers", {}) or {}
             allowed = {name: remote_headers[name] for name in ("ETag", "Last-Modified", "Content-Range")
                        if name in remote_headers}
-            return Response(status=status, headers=allowed)
+            resp = Response(status=status, headers=allowed)
+            if status == 304:
+                resp.cache_control.public = True
+                resp.cache_control.max_age = max_age
+            return resp
         print(f"[WARN] OSS download failed ({kind}/{hashes}): {type(error).__name__}")
         return Response(status=502)
